@@ -22,9 +22,11 @@ class MainActivity : FlutterActivity() {
                 if (call.method == "decode") {
                     val path = call.argument<String>("path")!!
                     val maxSeconds = call.argument<Int>("maxSeconds") ?: 60
+                    val targetRate = call.argument<Int>("targetRate") ?: 44100
+                    val mono = call.argument<Boolean>("mono") ?: false
                     thread {
                         try {
-                            val out = decodeToRaw(path, maxSeconds)
+                            val out = decodeToRaw(path, maxSeconds, targetRate, mono)
                             runOnUiThread { result.success(out) }
                         } catch (e: Exception) {
                             runOnUiThread { result.error("decode", e.message, null) }
@@ -47,7 +49,7 @@ class MainActivity : FlutterActivity() {
             }
     }
 
-    private fun decodeToRaw(path: String, maxSeconds: Int): Map<String, Any> {
+    private fun decodeToRaw(path: String, maxSeconds: Int, targetRate: Int, mono: Boolean): Map<String, Any> {
         val extractor = MediaExtractor()
         extractor.setDataSource(path)
         var track = -1
@@ -119,18 +121,25 @@ class MainActivity : FlutterActivity() {
             System.arraycopy(c, 0, all, pos, c.size)
             pos += c.size
         }
-        val outFrames = (totalFrames.toDouble() * 44100 / sampleRate).toInt()
-        val out = FloatArray(outFrames * 2)
+        val outFrames = (totalFrames.toDouble() * targetRate / sampleRate).toInt()
+        val outCh = if (mono) 1 else 2
+        val out = FloatArray(outFrames * outCh)
         for (i in 0 until outFrames) {
-            val src = i.toDouble() * sampleRate / 44100
+            val src = i.toDouble() * sampleRate / targetRate
             val i0 = src.toInt().coerceAtMost(totalFrames - 1)
             val i1 = (i0 + 1).coerceAtMost(totalFrames - 1)
             val frac = (src - i0).toFloat()
-            for (ch in 0..1) {
-                out[i * 2 + ch] = all[i0 * 2 + ch] * (1 - frac) + all[i1 * 2 + ch] * frac
+            if (mono) {
+                val a = (all[i0 * 2] + all[i0 * 2 + 1]) / 2
+                val b = (all[i1 * 2] + all[i1 * 2 + 1]) / 2
+                out[i] = a * (1 - frac) + b * frac
+            } else {
+                for (ch in 0..1) {
+                    out[i * 2 + ch] = all[i0 * 2 + ch] * (1 - frac) + all[i1 * 2 + ch] * frac
+                }
             }
         }
-        val file = File(cacheDir, "audio-44100.raw")
+        val file = File(cacheDir, "audio-$targetRate-$outCh-$maxSeconds.raw")
         FileOutputStream(file).use { fos ->
             val bb = ByteBuffer.allocate(out.size * 4).order(ByteOrder.LITTLE_ENDIAN)
             bb.asFloatBuffer().put(out)

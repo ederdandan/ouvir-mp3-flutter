@@ -79,8 +79,8 @@ void _fft(Float64List re, Float64List im) {
 
 Analysis analyzeSamples(Float32List samples, int sampleRate) {
   final duration = samples.length / sampleRate;
-  const frameSize = 8192;
-  const hop = frameSize ~/ 2;
+  final frameSize = sampleRate > 30000 ? 8192 : 4096;
+  final hop = frameSize ~/ 2;
   final hopTime = hop / sampleRate;
   final frames = max(1, (samples.length - frameSize) ~/ hop);
   final chroma = Float32List(frames * 12);

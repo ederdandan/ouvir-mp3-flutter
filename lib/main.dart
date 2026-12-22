@@ -14,7 +14,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
-const appVersion = 'v0.5';
+const appVersion = 'v0.6';
 const modelUrl =
     'https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s_fp16weights.onnx';
 const seg = 343980; // 7,8 s a 44,1 kHz
@@ -31,7 +31,7 @@ const stemIcons = [
 const channel = MethodChannel('separador/audio');
 const accent = Color(0xFF7C5CFF);
 
-Analysis _analyzeEntry(Float32List mono) => analyzeSamples(mono, 44100);
+Analysis _analyzeEntry(Float32List mono) => analyzeSamples(mono, 22050);
 
 void main() => runApp(const SeparadorApp());
 
@@ -211,16 +211,12 @@ class _HomePageState extends State<HomePage> {
     try {
       final decoded = await channel.invokeMapMethod<String, dynamic>(
         'decode',
-        {'path': mp3Path, 'maxSeconds': 600},
+        {'path': mp3Path, 'maxSeconds': 600, 'targetRate': 22050, 'mono': true},
       );
-      final frames = decoded!['frames'] as int;
-      final bytes = await File(decoded['path'] as String).readAsBytes();
-      final inter =
-          Float32List.view(bytes.buffer, bytes.offsetInBytes, frames * 2);
-      final mono = Float32List(frames);
-      for (var i = 0; i < frames; i++) {
-        mono[i] = (inter[i * 2] + inter[i * 2 + 1]) / 2;
-      }
+      final bytes = await File(decoded!['path'] as String).readAsBytes();
+      final frames = min(decoded['frames'] as int, bytes.length ~/ 4);
+      final mono =
+          Float32List.view(bytes.buffer, bytes.offsetInBytes, frames);
       final result = await compute(_analyzeEntry, mono);
       setState(() {
         analysis = result;
