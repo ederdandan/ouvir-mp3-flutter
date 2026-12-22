@@ -1,0 +1,128 @@
+package com.ederssilva.ouvir_mp3_separador
+
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.concurrent.thread
+
+class MainActivity : FlutterActivity() {
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "separador/audio")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "decode") {
+                    val path = call.argument<String>("path")!!
+                    val maxSeconds = call.argument<Int>("maxSeconds") ?: 60
+                    thread {
+                        try {
+                            val out = decodeToRaw(path, maxSeconds)
+                            runOnUiThread { result.success(out) }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.error("decode", e.message, null) }
+                        }
+                    }
+                } else {
+                    result.notImplemented()
+                }
+            }
+    }
+
+    private fun decodeToRaw(path: String, maxSeconds: Int): Map<String, Any> {
+        val extractor = MediaExtractor()
+        extractor.setDataSource(path)
+        var track = -1
+        var format: MediaFormat? = null
+        for (i in 0 until extractor.trackCount) {
+            val f = extractor.getTrackFormat(i)
+            if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                track = i
+                format = f
+                break
+            }
+        }
+        require(track >= 0 && format != null) { "nenhuma trilha de audio" }
+        extractor.selectTrack(track)
+        val sampleRate = format!!.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        val codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
+        codec.configure(format, null, null, 0)
+        codec.start()
+
+        val pcm = ArrayList<FloatArray>()
+        var totalFrames = 0
+        val maxFrames = maxSeconds * sampleRate
+        val info = MediaCodec.BufferInfo()
+        var inputDone = false
+        var outputDone = false
+        while (!outputDone && totalFrames < maxFrames) {
+            if (!inputDone) {
+                val inIdx = codec.dequeueInputBuffer(10000)
+                if (inIdx >= 0) {
+                    val buf = codec.getInputBuffer(inIdx)!!
+                    val size = extractor.readSampleData(buf, 0)
+                    if (size < 0) {
+                        codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputDone = true
+                    } else {
+                        codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
+                        extractor.advance()
+                    }
+                }
+            }
+            val outIdx = codec.dequeueOutputBuffer(info, 10000)
+            if (outIdx >= 0) {
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
+                val buf = codec.getOutputBuffer(outIdx)!!
+                buf.position(info.offset)
+                buf.limit(info.offset + info.size)
+                val shorts = buf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                val frames = shorts.remaining() / channels
+                val chunk = FloatArray(frames * 2)
+                for (i in 0 until frames) {
+                    val l = shorts.get(i * channels) / 32768f
+                    val r = if (channels > 1) shorts.get(i * channels + 1) / 32768f else l
+                    chunk[i * 2] = l
+                    chunk[i * 2 + 1] = r
+                }
+                pcm.add(chunk)
+                totalFrames += frames
+                codec.releaseOutputBuffer(outIdx, false)
+            }
+        }
+        codec.stop()
+        codec.release()
+        extractor.release()
+
+        val all = FloatArray(totalFrames * 2)
+        var pos = 0
+        for (c in pcm) {
+            System.arraycopy(c, 0, all, pos, c.size)
+            pos += c.size
+        }
+        val outFrames = (totalFrames.toDouble() * 44100 / sampleRate).toInt()
+        val out = FloatArray(outFrames * 2)
+        for (i in 0 until outFrames) {
+            val src = i.toDouble() * sampleRate / 44100
+            val i0 = src.toInt().coerceAtMost(totalFrames - 1)
+            val i1 = (i0 + 1).coerceAtMost(totalFrames - 1)
+            val frac = (src - i0).toFloat()
+            for (ch in 0..1) {
+                out[i * 2 + ch] = all[i0 * 2 + ch] * (1 - frac) + all[i1 * 2 + ch] * frac
+            }
+        }
+        val file = File(cacheDir, "audio-44100.raw")
+        FileOutputStream(file).use { fos ->
+            val bb = ByteBuffer.allocate(out.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+            bb.asFloatBuffer().put(out)
+            fos.write(bb.array())
+        }
+        return mapOf("path" to file.absolutePath, "frames" to outFrames)
+    }
+}
