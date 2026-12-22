@@ -1,0 +1,2 @@
+-keep class ai.onnxruntime.** { *; }
+-keep class com.masicai.flutter_onnxruntime.** { *; }
