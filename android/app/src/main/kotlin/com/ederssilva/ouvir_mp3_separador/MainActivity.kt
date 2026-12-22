@@ -6,6 +6,8 @@ import android.media.MediaFormat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import android.content.Intent
+import android.os.Build
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -28,6 +30,17 @@ class MainActivity : FlutterActivity() {
                             runOnUiThread { result.error("decode", e.message, null) }
                         }
                     }
+                } else if (call.method == "bgStart") {
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
+                    }
+                    val i = Intent(this, SeparacaoService::class.java)
+                    i.putExtra("texto", call.argument<String>("texto"))
+                    if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+                    result.success(true)
+                } else if (call.method == "bgStop") {
+                    stopService(Intent(this, SeparacaoService::class.java))
+                    result.success(true)
                 } else {
                     result.notImplemented()
                 }

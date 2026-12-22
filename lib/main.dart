@@ -9,8 +9,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
-const appVersion = 'v0.3';
+const appVersion = 'v0.4';
 const modelUrl =
     'https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s_fp16weights.onnx';
 const seg = 343980; // 7,8 s a 44,1 kHz
@@ -62,7 +64,7 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   String? mp3Path;
   String mp3Name = '';
-  String provider = 'NNAPI';
+  String provider = 'XNNPACK';
   int scopeSeconds = 60;
   bool busy = false;
   double progress = 0;
@@ -85,6 +87,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    restoreState();
     ticker = Timer.periodic(const Duration(milliseconds: 250), (_) {
       if (!mounted) return;
       final p = stemsReady ? players[0] : originalPlayer;
@@ -104,6 +107,48 @@ class _HomePageState extends State<HomePage> {
     }
     originalPlayer.dispose();
     super.dispose();
+  }
+
+  Future<void> saveState() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('mp3Path', mp3Path ?? '');
+    await prefs.setString('mp3Name', mp3Name);
+    await prefs.setString('provider', provider);
+    await prefs.setInt('scope', scopeSeconds);
+    await prefs.setBool('stemsReady', stemsReady);
+  }
+
+  Future<void> restoreState() async {
+    final prefs = await SharedPreferences.getInstance();
+    final path = prefs.getString('mp3Path') ?? '';
+    if (path.isEmpty || !await File(path).exists()) return;
+    setState(() {
+      mp3Path = path;
+      mp3Name = prefs.getString('mp3Name') ?? '';
+      provider = prefs.getString('provider') ?? 'XNNPACK';
+      scopeSeconds = prefs.getInt('scope') ?? 60;
+    });
+    await originalPlayer.setFilePath(path);
+    if (prefs.getBool('stemsReady') ?? false) {
+      final dir = await getApplicationDocumentsDirectory();
+      var ok = true;
+      for (var i = 0; i < 6; i++) {
+        final wav = '${dir.path}/${stemNames[i].toLowerCase()}.wav';
+        if (!await File(wav).exists()) { ok = false; break; }
+        await players[i].setFilePath(wav);
+      }
+      if (ok) {
+        setState(() {
+          stemsReady = true;
+          duration = players[0].duration ?? Duration.zero;
+        });
+        applyVolumes();
+        say('Trilhas da última separação restauradas. Aperte o play.');
+        return;
+      }
+    }
+    applyVolumes();
+    say('Última música restaurada. Toque em Separar.');
   }
 
   void say(String s) => setState(() {
@@ -189,6 +234,9 @@ class _HomePageState extends State<HomePage> {
     });
     final totalWatch = Stopwatch()..start();
     try {
+      await WakelockPlus.enable();
+      await channel.invokeMethod('bgStart',
+          {'texto': 'Separando $mp3Name com $provider…'});
       final model = await modelFile();
       say('Decodificando o MP3…');
       final decoded = await channel.invokeMapMethod<String, dynamic>(
@@ -294,7 +342,10 @@ class _HomePageState extends State<HomePage> {
     } catch (e) {
       say('ERRO: $e');
     } finally {
+      await WakelockPlus.disable();
+      await channel.invokeMethod('bgStop');
       setState(() => busy = false);
+      await saveState();
     }
   }
 
@@ -400,6 +451,7 @@ class _HomePageState extends State<HomePage> {
                               await originalPlayer.setFilePath(f!.path!);
                               applyVolumes();
                               say('MP3 escolhido. Toque em Separar.');
+                              await saveState();
                             }
                           },
                   ),
@@ -417,7 +469,7 @@ class _HomePageState extends State<HomePage> {
                         child: SegmentedButton<String>(
                           segments: const [
                             ButtonSegment(
-                                value: 'NNAPI', label: Text('NNAPI')),
+                                value: 'NNAPI', label: Text('NNAPI ⚠')),
                             ButtonSegment(
                                 value: 'XNNPACK', label: Text('XNNPACK')),
                             ButtonSegment(
@@ -426,7 +478,10 @@ class _HomePageState extends State<HomePage> {
                           selected: {provider},
                           onSelectionChanged: busy
                               ? null
-                              : (s) => setState(() => provider = s.first),
+                              : (s) {
+                                  setState(() => provider = s.first);
+                                  saveState();
+                                },
                         ),
                       ),
                     ],
@@ -444,7 +499,10 @@ class _HomePageState extends State<HomePage> {
                           selected: {scopeSeconds},
                           onSelectionChanged: busy
                               ? null
-                              : (s) => setState(() => scopeSeconds = s.first),
+                              : (s) {
+                                  setState(() => scopeSeconds = s.first);
+                                  saveState();
+                                },
                         ),
                       ),
                       const SizedBox(width: 10),
