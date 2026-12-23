@@ -51,10 +51,18 @@ class MainActivity : FlutterActivity() {
                     val pasta = call.argument<String>("pasta")!!
                     thread {
                         try {
+                            val velho = File(applicationContext.noBackupFilesDir,
+                                "youtubedl-android")
+                            val marca = File(velho, "python311.ok")
+                            if (!marca.exists()) {
+                                velho.deleteRecursively()
+                                velho.mkdirs()
+                                marca.writeText("ok")
+                            }
                             YoutubeDL.getInstance().init(applicationContext)
                             FFmpeg.getInstance().init(applicationContext)
                             try {
-                                YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
+                                YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.STABLE)
                             } catch (e: Exception) { }
                             val info = YoutubeDL.getInstance().getInfo(url)
                             val req = YoutubeDLRequest(url)
