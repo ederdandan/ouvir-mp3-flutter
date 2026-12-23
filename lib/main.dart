@@ -12,12 +12,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:record/record.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'analise.dart';
 
-const appVersion = 'v0.10';
+const appVersion = 'v0.11';
 const nuvemUrl =
     'https://ederssilva-apps--ouvir-mp3-separador-api.us-east.modal.run';
 const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
@@ -117,6 +118,8 @@ class _HomePageState extends State<HomePage> {
   String etapa = '';
   double progresso = 0;
   bool cifraSimples = false;
+  var conferencia = <int, Map<String, dynamic>>{};
+  bool conferindo = false;
   int tab = 0;
   int transpose = 0;
   double studySpeed = 1;
@@ -135,6 +138,7 @@ class _HomePageState extends State<HomePage> {
   Timer? metroTimer;
   final clickPlayer = AudioPlayer();
 
+  String arquivoMusica = 'musica.mp3';
   bool get temTrilhas => stemPronta.any((p) => p);
   double get bpmOriginal => analysis?.bpm ?? metroBpm;
 
@@ -221,6 +225,7 @@ class _HomePageState extends State<HomePage> {
       'data': p.data.toIso8601String(),
       'transpose': transpose,
       'posicao': position.inMilliseconds,
+      'arquivo': arquivoMusica,
       'cifraSimples': cifraSimples,
       'volumes': volumes,
       'letra': [
@@ -249,10 +254,124 @@ class _HomePageState extends State<HomePage> {
         .writeAsString(jsonEncode(meta));
   }
 
+
+  void _folhaAdicionar() {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: fundo,
+      isScrollControlled: true,
+      builder: (_) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                  const Text('Adicione uma música',
+                      style: TextStyle(
+                          fontSize: 20, fontWeight: FontWeight.bold)),
+                ],
+              ),
+              const SizedBox(height: 12),
+              _fonte(Icons.folder, 'Apps de Arquivos',
+                  'Músicas do app Arquivos, Google Drive, Dropbox e mais.',
+                  () {
+                Navigator.pop(context);
+                adicionarMusica();
+              }),
+              _fonte(Icons.photo_library, 'Galeria',
+                  'Importe mídia da galeria do seu dispositivo.', () {
+                Navigator.pop(context);
+                adicionarMusica();
+              }),
+              _fonte(Icons.fiber_manual_record, 'Gravar',
+                  'Grave uma música em formato de áudio.', () {
+                Navigator.pop(context);
+                gravarMusica();
+              }),
+              _fonte(Icons.play_circle_outline, 'YouTube',
+                  'Cole o link do vídeo e a gente importa o áudio.', () {
+                Navigator.pop(context);
+                adicionarYoutube();
+              }),
+              _fonte(Icons.cloud, 'SoundCloud',
+                  'Importe suas faixas do SoundCloud pelo link.', () {
+                Navigator.pop(context);
+                adicionarYoutube();
+              }),
+              _fonte(Icons.link, 'Armazenamento na nuvem',
+                  'Qualquer mídia de URLs públicas. Links de streaming não funcionarão.',
+                  () {
+                Navigator.pop(context);
+                adicionarYoutube();
+              }),
+              const SizedBox(height: 14),
+              Text('Formatos compatíveis',
+                  style: TextStyle(color: Colors.grey.shade500)),
+              Text('MP3, WAV, FLAC, M4A, MP4, MOV, WMA',
+                  style: TextStyle(color: Colors.grey.shade500)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _fonte(
+      IconData icone, String titulo, String descricao, VoidCallback onTap) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Material(
+        color: superficie,
+        borderRadius: BorderRadius.circular(16),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              children: [
+                Container(
+                  width: 56,
+                  height: 56,
+                  decoration: BoxDecoration(
+                    color: fundo,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Icon(icone, size: 30, color: destaque),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(titulo,
+                          style: const TextStyle(
+                              fontSize: 17, fontWeight: FontWeight.bold)),
+                      const SizedBox(height: 4),
+                      Text(descricao,
+                          style: TextStyle(color: Colors.grey.shade400)),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> adicionarMusica() async {
     final picked = await FilePicker.pickFiles(
       type: FileType.custom,
-      allowedExtensions: ['mp3', 'wav', 'm4a', 'ouvirmp3'],
+      allowedExtensions: ['mp3', 'wav', 'flac', 'm4a', 'mp4', 'mov', 'wma', 'ogg', 'ouvirmp3'],
     );
     if (picked.isEmpty || picked.first.path == null) return;
     final caminho = picked.first.path!;
@@ -264,11 +383,178 @@ class _HomePageState extends State<HomePage> {
     final id = DateTime.now().millisecondsSinceEpoch.toString();
     final dir = Directory('${raiz.path}/$id');
     await dir.create(recursive: true);
-    await File(caminho).copy('${dir.path}/musica.mp3');
+    final ext = caminho.split('.').last.toLowerCase();
+    arquivoMusica = 'musica.$ext';
+    await File(caminho).copy('${dir.path}/$arquivoMusica');
     final nome = picked.first.name
-        .replaceAll(RegExp(r'\.(mp3|wav|m4a)$', caseSensitive: false), '');
+        .replaceAll(RegExp(r'\.(mp3|wav|flac|m4a|mp4|mov|wma|ogg)$', caseSensitive: false), '');
     final p = Projeto(id, nome, '', DateTime.now(), dir);
     await abrirProjeto(p, novo: true);
+  }
+
+
+  Future<void> gravarMusica() async {
+    final gravador = AudioRecorder();
+    if (!await gravador.hasPermission()) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Preciso da permissão do microfone pra gravar.')));
+      }
+      return;
+    }
+    final raiz = await pastaProjetos();
+    final id = DateTime.now().millisecondsSinceEpoch.toString();
+    final dir = Directory('${raiz.path}/$id');
+    await dir.create(recursive: true);
+    arquivoMusica = 'musica.m4a';
+    await gravador.start(const RecordConfig(),
+        path: '${dir.path}/musica.m4a');
+    if (!mounted) return;
+    final parar = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => AlertDialog(
+        title: const Text('Gravando…'),
+        content: const Text(
+            'Toque ou cante. Quando terminar, toque em Parar e a gente separa.'),
+        actions: [
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Parar e separar')),
+        ],
+      ),
+    );
+    await gravador.stop();
+    await gravador.dispose();
+    if (parar != true) return;
+    final agora = DateTime.now();
+    final p = Projeto(
+        id,
+        'Gravação ${agora.day}/${agora.month} ${agora.hour}:${agora.minute.toString().padLeft(2, '0')}',
+        '',
+        agora,
+        dir);
+    await abrirProjeto(p, novo: true);
+  }
+
+  Future<void> adicionarYoutube() async {
+    final ctrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Link do YouTube'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+              hintText: 'Cole o link do vídeo…'),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancelar')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Importar')),
+        ],
+      ),
+    );
+    final url = ctrl.text.trim();
+    if (ok != true || url.isEmpty) return;
+    final raiz = await pastaProjetos();
+    final id = DateTime.now().millisecondsSinceEpoch.toString();
+    final dir = Directory('${raiz.path}/$id');
+    await dir.create(recursive: true);
+    final p = Projeto(id, 'Do YouTube', '', DateTime.now(), dir);
+    setState(() {
+      projeto = p;
+      analysis = null;
+      letra = [];
+      tab = 0;
+      for (var i = 0; i < 6; i++) {
+        stemPronta[i] = false;
+      }
+      separando = true;
+      progresso = 0;
+      etapa = 'Baixando do YouTube…';
+    });
+    try {
+      final cliente = HttpClient();
+      final req = await cliente.postUrl(Uri.parse('$nuvemUrl/youtube'));
+      req.headers.set('x-senha', nuvemSenha);
+      req.headers.set('content-type', 'application/json');
+      req.add(utf8.encode(jsonEncode({'url': url})));
+      final resp = await req.close();
+      final bytes = await resp.fold<BytesBuilder>(
+          BytesBuilder(), (b, parte) => b..add(parte));
+      cliente.close();
+      if (resp.statusCode != 200) {
+        throw Exception('link recusado');
+      }
+      final jobId =
+          (jsonDecode(utf8.decode(bytes.toBytes())) as Map)['id'];
+      final baixadas = <String>{};
+      final relogio = Stopwatch()..start();
+      while (true) {
+        await Future.delayed(const Duration(seconds: 4));
+        final statusBytes = await nuvemGet('/trabalho/$jobId');
+        final status =
+            jsonDecode(utf8.decode(statusBytes as List<int>)) as Map;
+        final fase = status['fase'] as String;
+        final prontos = (status['prontos'] as List).cast<String>();
+        for (final nome in prontos) {
+          if (baixadas.contains(nome)) continue;
+          if (nome == 'musica') {
+            final mb = await nuvemGet('/arquivo/$jobId/musica.mp3');
+            arquivoMusica = 'musica.mp3';
+            await File('${dir.path}/musica.mp3')
+                .writeAsBytes(mb as List<int>);
+            await originalPlayer.setFilePath('${dir.path}/musica.mp3');
+            analisar();
+          } else if (nome == 'letra') {
+            final lb = await nuvemGet('/arquivo/$jobId/letra.json');
+            final lista = jsonDecode(utf8.decode(lb as List<int>)) as List;
+            setState(() {
+              letra = [
+                for (final l in lista)
+                  LinhaLetra((l['inicio'] as num).toDouble(),
+                      (l['fim'] as num).toDouble(), l['texto'] as String)
+              ];
+            });
+          } else {
+            final tb = await nuvemGet('/arquivo/$jobId/$nome.mp3');
+            final caminho = '${dir.path}/$nome.mp3';
+            await File(caminho).writeAsBytes(tb as List<int>);
+            final i = stemFiles.indexOf(nome);
+            if (i >= 0) {
+              await players[i].setFilePath(caminho);
+              setState(() => stemPronta[i] = true);
+              applyVolumes();
+              applyAudio();
+            }
+          }
+          baixadas.add(nome);
+        }
+        setState(() {
+          progresso = baixadas.length / 8;
+          etapa = fase == 'pronto'
+              ? ''
+              : '$fase… ${relogio.elapsed.inSeconds}s '
+                  '(${(progresso * 100).round()}%)';
+        });
+        if (fase == 'pronto') break;
+        if (fase == 'erro') throw Exception(status['erro'] ?? 'erro');
+        if (relogio.elapsed.inMinutes > 12) throw Exception('demorou');
+      }
+      p.separado = true;
+      await salvarMeta();
+      setState(() => etapa = 'Pronto! Aperte o play.');
+    } catch (e) {
+      setState(() => etapa =
+          'Não consegui importar esse link. Confira se o vídeo é público.');
+    } finally {
+      setState(() => separando = false);
+    }
   }
 
   Future<void> importarProjeto(String caminho) async {
@@ -383,7 +669,13 @@ class _HomePageState extends State<HomePage> {
         volumes[i] = 0.8;
       }
     });
-    await originalPlayer.setFilePath('${p.dir.path}/musica.mp3');
+    // descobre a extensao guardada (mp3, m4a, wav...)
+    arquivoMusica = 'musica.mp3';
+    await for (final e in p.dir.list()) {
+      final nome = e.path.split('/').last;
+      if (nome.startsWith('musica.')) arquivoMusica = nome;
+    }
+    await originalPlayer.setFilePath('${p.dir.path}/$arquivoMusica');
     // restaura meta salva
     final metaFile = File('${p.dir.path}/meta.json');
     if (await metaFile.exists()) {
@@ -475,7 +767,7 @@ class _HomePageState extends State<HomePage> {
       final decoded = await channel.invokeMapMethod<String, dynamic>(
         'decode',
         {
-          'path': '${p.dir.path}/musica.mp3',
+          'path': '${p.dir.path}/$arquivoMusica',
           'maxSeconds': 600,
           'targetRate': 22050,
           'mono': true,
@@ -524,12 +816,12 @@ class _HomePageState extends State<HomePage> {
     await channel.invokeMethod('bgStart', {'nome': p.nome, 'motor': 'nuvem'});
     final relogio = Stopwatch()..start();
     try {
-      final dados = await File('${p.dir.path}/musica.mp3').readAsBytes();
+      final dados = await File('${p.dir.path}/$arquivoMusica').readAsBytes();
       const fronteira = '----ouvirmp3fronteira';
       final corpo = BytesBuilder()
         ..add(('--$fronteira\r\n'
                 'Content-Disposition: form-data; name="arquivo"; '
-                'filename="musica.mp3"\r\n'
+                'filename="$arquivoMusica"\r\n'
                 'Content-Type: audio/mpeg\r\n\r\n')
             .codeUnits)
         ..add(dados)
@@ -756,6 +1048,84 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+
+  Future<void> conferirCifra() async {
+    final p = projeto;
+    final a = analysis;
+    if (p == null || a == null || conferindo) return;
+    setState(() {
+      conferindo = true;
+      etapa = 'Conferindo a cifra com uma segunda análise…';
+    });
+    try {
+      // harmonia = guitarra + piano + outros (sem voz, bateria e baixo)
+      final partes = <List<int>>[];
+      for (final nome in ['guitarra', 'piano', 'outros']) {
+        final f = File('${p.dir.path}/$nome.mp3');
+        if (await f.exists()) partes.add(await f.readAsBytes());
+      }
+      if (partes.isEmpty) throw Exception('sem trilhas');
+      // envia a primeira parte harmonica disponivel mais forte (guitarra)
+      // e os acordes; a nuvem compara acorde a acorde
+      const fronteira = '----ouvirmp3conf';
+      final acordesJson = jsonEncode([
+        for (final seg in a.segments)
+          {
+            'inicio': seg.start,
+            'fim': seg.end,
+            'raiz': seg.root,
+            'sufixo': seg.suffix,
+          }
+      ]);
+      final corpo = BytesBuilder()
+        ..add(('--$fronteira\r\n'
+                'Content-Disposition: form-data; name="arquivo"; '
+                'filename="harmonia.mp3"\r\n\r\n')
+            .codeUnits)
+        ..add(partes.first)
+        ..add(('\r\n--$fronteira\r\n'
+                'Content-Disposition: form-data; name="acordes"\r\n\r\n'
+                '$acordesJson\r\n--$fronteira--\r\n')
+            .codeUnits);
+      final cliente = HttpClient();
+      final req = await cliente.postUrl(Uri.parse('$nuvemUrl/conferir'));
+      req.headers.set('x-senha', nuvemSenha);
+      req.headers.set(
+          'content-type', 'multipart/form-data; boundary=$fronteira');
+      req.add(corpo.toBytes());
+      final resp = await req.close();
+      final bytes = await resp.fold<BytesBuilder>(
+          BytesBuilder(), (b, parte) => b..add(parte));
+      cliente.close();
+      final jobId =
+          (jsonDecode(utf8.decode(bytes.toBytes())) as Map)['id'];
+      while (true) {
+        await Future.delayed(const Duration(seconds: 3));
+        final sb = await nuvemGet('/trabalho/$jobId');
+        final status = jsonDecode(utf8.decode(sb as List<int>)) as Map;
+        if (status['fase'] == 'pronto') break;
+        if (status['fase'] == 'erro') throw Exception('erro');
+      }
+      final cb = await nuvemGet('/arquivo/$jobId/conferencia.json');
+      final lista = jsonDecode(utf8.decode(cb as List<int>)) as List;
+      var concordam = 0;
+      setState(() {
+        conferencia = {
+          for (var i = 0; i < lista.length; i++)
+            i: (lista[i] as Map).cast<String, dynamic>()
+        };
+        concordam =
+            lista.where((e) => (e as Map)['concorda'] == true).length;
+        etapa = 'Dupla conferência: $concordam de ${lista.length} acordes '
+            'confirmados pela segunda análise.';
+      });
+    } catch (e) {
+      setState(() => etapa = 'Não consegui conferir a cifra agora.');
+    } finally {
+      setState(() => conferindo = false);
+    }
+  }
+
   // ---------- audio: volumes, tom, velocidade ----------
 
   void applyVolumes() {
@@ -896,9 +1266,24 @@ class _HomePageState extends State<HomePage> {
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14)),
                       ),
-                      onPressed: adicionarMusica,
+                      onPressed: _folhaAdicionar,
                       icon: const Icon(Icons.add),
                       label: const Text('Adicionar música'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: superficie,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14)),
+                      ),
+                      onPressed: adicionarYoutube,
+                      icon: const Icon(Icons.play_circle_outline),
+                      label: const Text('Link do YouTube'),
                     ),
                   ),
                 ],
@@ -1138,7 +1523,9 @@ class _HomePageState extends State<HomePage> {
               alignment: Alignment.centerLeft,
               padding: const EdgeInsets.only(left: 10),
               child: Text(
-                transposed(seg),
+                conferencia.containsKey(i)
+                    ? '${transposed(seg)} ${conferencia[i]!['concorda'] == true ? '✓' : '⚠'}'
+                    : transposed(seg),
                 style: TextStyle(
                   fontSize: 17,
                   fontWeight: FontWeight.bold,
@@ -1408,6 +1795,13 @@ class _HomePageState extends State<HomePage> {
                 },
               ),
               const Spacer(),
+              IconButton(
+                icon: Icon(conferindo
+                    ? Icons.hourglass_top
+                    : Icons.fact_check_outlined),
+                tooltip: 'Dupla conferência da cifra',
+                onPressed: conferindo ? null : conferirCifra,
+              ),
               IconButton(
                 icon: const Icon(Icons.copy),
                 tooltip: 'Copiar cifra com letra',
