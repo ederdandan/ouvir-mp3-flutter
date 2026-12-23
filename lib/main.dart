@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -14,7 +15,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
-const appVersion = 'v0.6';
+const appVersion = 'v0.7';
 const modelUrl =
     'https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s_fp16weights.onnx';
 const seg = 343980; // 7,8 s a 44,1 kHz
@@ -29,6 +30,9 @@ const stemIcons = [
   Icons.more_horiz,
 ];
 const channel = MethodChannel('separador/audio');
+const nuvemUrl =
+    'https://ederssilva-apps--ouvir-mp3-separador-separar-endpoint.us-east.modal.run';
+const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
 const accent = Color(0xFF7C5CFF);
 
 Analysis _analyzeEntry(Float32List mono) => analyzeSamples(mono, 22050);
@@ -145,9 +149,11 @@ class _HomePageState extends State<HomePage> {
       final dir = await getApplicationDocumentsDirectory();
       var ok = true;
       for (var i = 0; i < 6; i++) {
-        final wav = '${dir.path}/${stemNames[i].toLowerCase()}.wav';
-        if (!await File(wav).exists()) { ok = false; break; }
-        await players[i].setFilePath(wav);
+        final base = '${dir.path}/${stemNames[i].toLowerCase()}';
+        final arquivo =
+            await File('$base.mp3').exists() ? '$base.mp3' : '$base.wav';
+        if (!await File(arquivo).exists()) { ok = false; break; }
+        await players[i].setFilePath(arquivo);
       }
       if (ok) {
         setState(() {
@@ -284,6 +290,78 @@ class _HomePageState extends State<HomePage> {
         return OrtProvider.CPU;
       default:
         return OrtProvider.NNAPI;
+    }
+  }
+
+
+  Future<void> separarNuvem() async {
+    if (mp3Path == null || busy) return;
+    setState(() {
+      busy = true;
+      progress = 0;
+      stemsReady = false;
+    });
+    await WakelockPlus.enable();
+    await channel.invokeMethod('bgStart', {'nome': mp3Name, 'motor': 'nuvem'});
+    final relogio = Stopwatch()..start();
+    final timer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (mounted && busy) {
+        say('Separando na nuvem… ${relogio.elapsed.inSeconds} s '
+            '(a primeira vez liga a placa de vídeo, ~1–2 min).');
+      }
+    });
+    try {
+      say('Enviando a música pra nuvem…');
+      final bytes = await File(mp3Path!).readAsBytes();
+      const fronteira = '----ouvirmp3fronteira';
+      final corpo = BytesBuilder()
+        ..add('--$fronteira\r\n'
+                'Content-Disposition: form-data; name="arquivo"; '
+                'filename="musica.mp3"\r\n'
+                'Content-Type: audio/mpeg\r\n\r\n'
+            .codeUnits)
+        ..add(bytes)
+        ..add('\r\n--$fronteira--\r\n'.codeUnits);
+      final cliente = HttpClient();
+      final req = await cliente.postUrl(Uri.parse(nuvemUrl));
+      req.headers.set('x-senha', nuvemSenha);
+      req.headers.set('content-type',
+          'multipart/form-data; boundary=$fronteira');
+      req.add(corpo.toBytes());
+      final resp = await req.close();
+      final zipBytes = await resp.fold<BytesBuilder>(
+          BytesBuilder(), (b, parte) => b..add(parte));
+      cliente.close();
+      if (resp.statusCode != 200) {
+        throw Exception('nuvem respondeu ${resp.statusCode}');
+      }
+      say('Baixou as trilhas. Preparando o mixer…');
+      final arquivo = ZipDecoder().decodeBytes(zipBytes.toBytes());
+      final dir = await getApplicationDocumentsDirectory();
+      for (var i = 0; i < 6; i++) {
+        final nome = '${stemNames[i].toLowerCase()}.mp3';
+        final entrada = arquivo.files.firstWhere((f) => f.name == nome);
+        final caminho = '${dir.path}/$nome';
+        await File(caminho).writeAsBytes(entrada.content as List<int>);
+        await players[i].setFilePath(caminho);
+        await players[i].seek(Duration.zero);
+      }
+      setState(() {
+        stemsReady = true;
+        position = Duration.zero;
+        duration = players[0].duration ?? Duration.zero;
+      });
+      applyVolumes();
+      say('PRONTO na nuvem em ${relogio.elapsed.inSeconds} s. '
+          'Aperte o play e mexa no mixer.');
+    } catch (e) {
+      say('ERRO na nuvem: $e');
+    } finally {
+      timer.cancel();
+      await WakelockPlus.disable();
+      await channel.invokeMethod('bgStop');
+      setState(() => busy = false);
+      await saveState();
     }
   }
 
@@ -575,6 +653,16 @@ class _HomePageState extends State<HomePage> {
                         child: const Text('Separar'),
                       ),
                     ],
+                  ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed:
+                          (mp3Path == null || busy) ? null : separarNuvem,
+                      icon: const Icon(Icons.cloud_upload),
+                      label: const Text('Separar rápido (nuvem)'),
+                    ),
                   ),
                   if (busy) ...[
                     const SizedBox(height: 10),
