@@ -16,6 +16,7 @@ import kotlin.concurrent.thread
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.ffmpeg.FFmpeg
+import com.yausername.ffmpeg.FFmpegRequest
 
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -70,6 +71,27 @@ class MainActivity : FlutterActivity() {
                         } catch (e: Exception) {
                             runOnUiThread {
                                 result.error("youtube", e.message, null)
+                            }
+                        }
+                    }
+                } else if (call.method == "converter") {
+                    val entrada = call.argument<String>("entrada")!!
+                    val saida = call.argument<String>("saida")!!
+                    thread {
+                        try {
+                            FFmpeg.getInstance().init(applicationContext)
+                            val req = FFmpegRequest()
+                            req.addOption("-y")
+                            req.addOption("-i", entrada)
+                            req.addOption("-vn")
+                            req.addOption("-codec:a", "libmp3lame")
+                            req.addOption("-b:a", "192k")
+                            req.addOption(saida)
+                            FFmpeg.getInstance().execute(req)
+                            runOnUiThread { result.success(true) }
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                result.error("converter", e.message, null)
                             }
                         }
                     }
