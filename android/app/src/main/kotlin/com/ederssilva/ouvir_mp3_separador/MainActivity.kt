@@ -54,9 +54,7 @@ class MainActivity : FlutterActivity() {
                             YoutubeDL.getInstance().init(applicationContext)
                             FFmpeg.getInstance().init(applicationContext)
                             try {
-                                YoutubeDL.getInstance().updateYoutubeDL(
-                                    applicationContext,
-                                    YoutubeDL.UpdateChannel.STABLE)
+                                YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
                             } catch (e: Exception) { }
                             val info = YoutubeDL.getInstance().getInfo(url)
                             val req = YoutubeDLRequest(url)
