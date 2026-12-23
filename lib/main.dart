@@ -14,6 +14,7 @@ import 'package:just_audio/just_audio.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'analise.dart';
@@ -465,96 +466,44 @@ class _HomePageState extends State<HomePage> {
     final id = DateTime.now().millisecondsSinceEpoch.toString();
     final dir = Directory('${raiz.path}/$id');
     await dir.create(recursive: true);
-    final p = Projeto(id, 'Do YouTube', '', DateTime.now(), dir);
-    setState(() {
-      projeto = p;
-      analysis = null;
-      letra = [];
-      tab = 0;
-      for (var i = 0; i < 6; i++) {
-        stemPronta[i] = false;
-      }
-      separando = true;
-      progresso = 0;
-      etapa = 'Baixando do YouTube…';
-    });
+    var titulo = 'Do YouTube';
     try {
-      final cliente = HttpClient();
-      final req = await cliente.postUrl(Uri.parse('$nuvemUrl/youtube'));
-      req.headers.set('x-senha', nuvemSenha);
-      req.headers.set('content-type', 'application/json');
-      req.add(utf8.encode(jsonEncode({'url': url})));
-      final resp = await req.close();
-      final bytes = await resp.fold<BytesBuilder>(
-          BytesBuilder(), (b, parte) => b..add(parte));
-      cliente.close();
-      if (resp.statusCode != 200) {
-        throw Exception('link recusado');
-      }
-      final jobId =
-          (jsonDecode(utf8.decode(bytes.toBytes())) as Map)['id'];
-      final baixadas = <String>{};
-      final relogio = Stopwatch()..start();
-      while (true) {
-        await Future.delayed(const Duration(seconds: 4));
-        final statusBytes = await nuvemGet('/trabalho/$jobId');
-        final status =
-            jsonDecode(utf8.decode(statusBytes as List<int>)) as Map;
-        final fase = status['fase'] as String;
-        final prontos = (status['prontos'] as List).cast<String>();
-        for (final nome in prontos) {
-          if (baixadas.contains(nome)) continue;
-          if (nome == 'musica') {
-            final mb = await nuvemGet('/arquivo/$jobId/musica.mp3');
-            arquivoMusica = 'musica.mp3';
-            await File('${dir.path}/musica.mp3')
-                .writeAsBytes(mb as List<int>);
-            await originalPlayer.setFilePath('${dir.path}/musica.mp3');
-            analisar();
-          } else if (nome == 'letra') {
-            final lb = await nuvemGet('/arquivo/$jobId/letra.json');
-            final lista = jsonDecode(utf8.decode(lb as List<int>)) as List;
-            setState(() {
-              letra = [
-                for (final l in lista)
-                  LinhaLetra((l['inicio'] as num).toDouble(),
-                      (l['fim'] as num).toDouble(), l['texto'] as String)
-              ];
-            });
-          } else {
-            final tb = await nuvemGet('/arquivo/$jobId/$nome.mp3');
-            final caminho = '${dir.path}/$nome.mp3';
-            await File(caminho).writeAsBytes(tb as List<int>);
-            final i = stemFiles.indexOf(nome);
-            if (i >= 0) {
-              await players[i].setFilePath(caminho);
-              setState(() => stemPronta[i] = true);
-              applyVolumes();
-              applyAudio();
-            }
-          }
-          baixadas.add(nome);
+      final yt = YoutubeExplode();
+      final video = await yt.videos.get(url);
+      titulo = video.title;
+      final manifest = await yt.videos.streamsClient.getManifest(video.id);
+      final audio = manifest.audioOnly.withHighestBitrate();
+      final stream = yt.videos.streamsClient.get(audio);
+      arquivoMusica = 'musica.m4a';
+      final sink = File('${dir.path}/musica.m4a').openWrite();
+      var baixado = 0;
+      final total = audio.size.totalBytes;
+      await for (final pedaco in stream) {
+        sink.add(pedaco);
+        baixado += pedaco.length;
+        if (mounted) {
+          setState(() {
+            separando = true;
+            progresso = total == 0 ? 0 : baixado / total;
+            etapa =
+                'Baixando do YouTube… ${(progresso * 100).round()}%';
+          });
         }
-        setState(() {
-          progresso = baixadas.length / 8;
-          etapa = fase == 'pronto'
-              ? ''
-              : '$fase… ${relogio.elapsed.inSeconds}s '
-                  '(${(progresso * 100).round()}%)';
-        });
-        if (fase == 'pronto') break;
-        if (fase == 'erro') throw Exception(status['erro'] ?? 'erro');
-        if (relogio.elapsed.inMinutes > 12) throw Exception('demorou');
       }
-      p.separado = true;
-      await salvarMeta();
-      setState(() => etapa = 'Pronto! Aperte o play.');
+      await sink.close();
+      yt.close();
     } catch (e) {
-      setState(() => etapa =
-          'Não consegui importar esse link. Confira se o vídeo é público.');
-    } finally {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text(
+                'Não consegui baixar esse link. Confira se o vídeo é público.')));
+      }
       setState(() => separando = false);
+      return;
     }
+    setState(() => separando = false);
+    final p = Projeto(id, titulo, 'YouTube', DateTime.now(), dir);
+    await abrirProjeto(p, novo: true);
   }
 
   Future<void> importarProjeto(String caminho) async {

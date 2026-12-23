@@ -39,6 +39,7 @@ dependencies:
   just_audio: ^0.10.6
   path_provider: ^2.1.7
   archive: ^4.0.0
+  youtube_explode_dart: ^2.0.0
   record: ^6.0.0
   share_plus: ^13.3.1
   wakelock_plus: ^1.8.2
