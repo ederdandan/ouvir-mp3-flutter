@@ -1,4 +1,6 @@
+
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -7,33 +9,28 @@ import 'package:archive/archive.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'analise.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
-const appVersion = 'v0.7';
-const modelUrl =
-    'https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s_fp16weights.onnx';
-const seg = 343980; // 7,8 s a 44,1 kHz
-const stemNames = ['Voz', 'Bateria', 'Baixo', 'Guitarra', 'Piano', 'Outros'];
-const stemModelIndex = [3, 0, 1, 4, 5, 2];
-const stemIcons = [
-  Icons.mic,
-  Icons.album,
-  Icons.graphic_eq,
-  Icons.music_note,
-  Icons.piano,
-  Icons.more_horiz,
-];
-const channel = MethodChannel('separador/audio');
+import 'analise.dart';
+
+const appVersion = 'v0.8';
 const nuvemUrl =
-    'https://ederssilva-apps--ouvir-mp3-separador-separar-endpoint.us-east.modal.run';
+    'https://ederssilva-apps--ouvir-mp3-separador-api.us-east.modal.run';
 const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
-const accent = Color(0xFF7C5CFF);
+const channel = MethodChannel('separador/audio');
+const fundo = Color(0xFF10141A);
+const superficie = Color(0xFF1C232D);
+const destaque = Color(0xFF35C4D8);
+const stemNames = ['Voz', 'Bateria', 'Baixo', 'Guitarra', 'Piano', 'Outros'];
+const stemFiles = ['voz', 'bateria', 'baixo', 'guitarra', 'piano', 'outros'];
+const stemIcons = [
+  Icons.mic, Icons.album, Icons.graphic_eq,
+  Icons.music_note, Icons.piano, Icons.more_horiz,
+];
 
 Analysis _analyzeEntry(Float32List mono) => analyzeSamples(mono, 22050);
 
@@ -44,16 +41,14 @@ class SeparadorApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Ouvir MP3 — Separador',
+      title: 'Ouvir MP3',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark(useMaterial3: true).copyWith(
-        scaffoldBackgroundColor: const Color(0xFF101018),
+        scaffoldBackgroundColor: fundo,
         colorScheme: const ColorScheme.dark(
-          primary: accent,
-          surface: Color(0xFF1B1B28),
-        ),
+            primary: destaque, surface: superficie),
         sliderTheme: const SliderThemeData(
-          activeTrackColor: accent,
+          activeTrackColor: destaque,
           thumbColor: Colors.white,
           trackHeight: 3,
         ),
@@ -63,6 +58,22 @@ class SeparadorApp extends StatelessWidget {
   }
 }
 
+class Projeto {
+  Projeto(this.id, this.nome, this.artista, this.data, this.dir);
+  final String id;
+  String nome;
+  String artista;
+  final DateTime data;
+  final Directory dir;
+  bool separado = false;
+}
+
+class LinhaLetra {
+  LinhaLetra(this.inicio, this.fim, this.texto);
+  final double inicio, fim;
+  final String texto;
+}
+
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
   @override
@@ -70,154 +81,341 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  String? mp3Path;
-  String mp3Name = '';
-  String provider = 'XNNPACK';
-  int scopeSeconds = 60;
-  bool busy = false;
-  double progress = 0;
-  String status = 'Escolha um MP3 para começar.';
-  final log = <String>[];
+  // biblioteca
+  final projetos = <Projeto>[];
+  String busca = '';
+  bool carregandoBiblioteca = true;
 
-  // Um player por trilha, pré-carregados: o play é instantâneo e o mixer
-  // mexe no volume de cada um em tempo real, como no Moises.
+  // projeto aberto
+  Projeto? projeto;
+  Analysis? analysis;
+  var letra = <LinhaLetra>[];
   final players = List.generate(6, (_) => AudioPlayer());
   final originalPlayer = AudioPlayer();
-  final volumes = List.filled(6, 1.0);
+  final volumes = List.filled(6, 0.8);
   final muted = List.filled(6, false);
   final solo = List.filled(6, false);
-  bool stemsReady = false;
+  final stemPronta = List.filled(6, false);
+  bool separando = false;
+  String etapa = '';
   int tab = 0;
-  Analysis? analysis;
-  bool analyzing = false;
   int transpose = 0;
-  bool metroOn = false;
-  double metroBpm = 100;
-  Timer? metroTimer;
-  final clickPlayer = AudioPlayer();
+  double studySpeed = 1;
+  Duration? loopA, loopB;
   bool playing = false;
   Duration position = Duration.zero;
   Duration duration = Duration.zero;
   Timer? ticker;
 
+  // metronomo
+  bool metroOn = false;
+  double metroBpm = 100;
+  double metroVolume = 0.7;
+  double metroPan = 0;
+  double subdiv = 1;
+  Timer? metroTimer;
+  final clickPlayer = AudioPlayer();
+
+  bool get temTrilhas => stemPronta.any((p) => p);
+  double get bpmOriginal => analysis?.bpm ?? metroBpm;
+
   @override
   void initState() {
     super.initState();
-    restoreState();
+    carregarBiblioteca();
     ticker = Timer.periodic(const Duration(milliseconds: 250), (_) {
-      if (!mounted) return;
-      final p = stemsReady ? players[0] : originalPlayer;
+      if (!mounted || projeto == null) return;
+      final p = temTrilhas ? players[stemPronta.indexOf(true)] : originalPlayer;
       setState(() {
         position = p.position;
         duration = p.duration ?? duration;
         playing = p.playing;
       });
+      if (loopA != null && loopB != null && position >= loopB!) {
+        seekAll(loopA!);
+      }
     });
   }
 
   @override
   void dispose() {
     ticker?.cancel();
+    metroTimer?.cancel();
     for (final p in players) {
       p.dispose();
     }
     originalPlayer.dispose();
+    clickPlayer.dispose();
     super.dispose();
   }
 
-  Future<void> saveState() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('mp3Path', mp3Path ?? '');
-    await prefs.setString('mp3Name', mp3Name);
-    await prefs.setString('provider', provider);
-    await prefs.setInt('scope', scopeSeconds);
-    await prefs.setBool('stemsReady', stemsReady);
+  // ---------- biblioteca / projetos ----------
+
+  Future<Directory> pastaProjetos() async {
+    final docs = await getApplicationDocumentsDirectory();
+    final dir = Directory('${docs.path}/projetos');
+    await dir.create(recursive: true);
+    return dir;
   }
 
-  Future<void> restoreState() async {
-    final prefs = await SharedPreferences.getInstance();
-    final path = prefs.getString('mp3Path') ?? '';
-    if (path.isEmpty || !await File(path).exists()) return;
+  Future<void> carregarBiblioteca() async {
+    final raiz = await pastaProjetos();
+    final lista = <Projeto>[];
+    await for (final e in raiz.list()) {
+      if (e is! Directory) continue;
+      final metaFile = File('${e.path}/meta.json');
+      if (!await metaFile.exists()) continue;
+      try {
+        final meta = jsonDecode(await metaFile.readAsString())
+            as Map<String, dynamic>;
+        final p = Projeto(
+          meta['id'] as String,
+          meta['nome'] as String? ?? 'Sem nome',
+          meta['artista'] as String? ?? '',
+          DateTime.tryParse(meta['data'] as String? ?? '') ?? DateTime.now(),
+          e,
+        );
+        p.separado = await File('${e.path}/voz.mp3').exists();
+        lista.add(p);
+      } catch (_) {}
+    }
+    lista.sort((a, b) => b.data.compareTo(a.data));
     setState(() {
-      mp3Path = path;
-      mp3Name = prefs.getString('mp3Name') ?? '';
-      provider = prefs.getString('provider') ?? 'XNNPACK';
-      scopeSeconds = prefs.getInt('scope') ?? 60;
+      projetos
+        ..clear()
+        ..addAll(lista);
+      carregandoBiblioteca = false;
     });
-    await originalPlayer.setFilePath(path);
-    if (prefs.getBool('stemsReady') ?? false) {
-      final dir = await getApplicationDocumentsDirectory();
-      var ok = true;
+  }
+
+  Future<void> salvarMeta() async {
+    final p = projeto;
+    if (p == null) return;
+    final meta = <String, dynamic>{
+      'id': p.id,
+      'nome': p.nome,
+      'artista': p.artista,
+      'data': p.data.toIso8601String(),
+      'transpose': transpose,
+      'volumes': volumes,
+      'letra': [
+        for (final l in letra)
+          {'inicio': l.inicio, 'fim': l.fim, 'texto': l.texto}
+      ],
+      if (analysis != null)
+        'analise': {
+          'duration': analysis!.duration,
+          'bpm': analysis!.bpm,
+          'keyName': analysis!.keyName,
+          'keyShort': analysis!.keyShort,
+          'beats': analysis!.beats,
+          'segments': [
+            for (final s in analysis!.segments)
+              {
+                'start': s.start, 'end': s.end, 'chord': s.chord,
+                'root': s.root, 'suffix': s.suffix,
+                'confidence': s.confidence, 'bassPc': s.bassPc,
+                'bassShare': s.bassShare,
+              }
+          ],
+        },
+    };
+    await File('${p.dir.path}/meta.json')
+        .writeAsString(jsonEncode(meta));
+  }
+
+  Future<void> adicionarMusica() async {
+    final picked = await FilePicker.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['mp3', 'wav', 'm4a', 'ouvirmp3'],
+    );
+    if (picked.isEmpty || picked.first.path == null) return;
+    final caminho = picked.first.path!;
+    if (caminho.toLowerCase().endsWith('.ouvirmp3')) {
+      await importarProjeto(caminho);
+      return;
+    }
+    final raiz = await pastaProjetos();
+    final id = DateTime.now().millisecondsSinceEpoch.toString();
+    final dir = Directory('${raiz.path}/$id');
+    await dir.create(recursive: true);
+    await File(caminho).copy('${dir.path}/musica.mp3');
+    final nome = picked.first.name
+        .replaceAll(RegExp(r'\.(mp3|wav|m4a)$', caseSensitive: false), '');
+    final p = Projeto(id, nome, '', DateTime.now(), dir);
+    await abrirProjeto(p, novo: true);
+  }
+
+  Future<void> importarProjeto(String caminho) async {
+    final bytes = await File(caminho).readAsBytes();
+    final zip = ZipDecoder().decodeBytes(bytes);
+    final raiz = await pastaProjetos();
+    final id = DateTime.now().millisecondsSinceEpoch.toString();
+    final dir = Directory('${raiz.path}/$id');
+    await dir.create(recursive: true);
+    for (final f in zip.files) {
+      if (!f.isFile) continue;
+      final nome = f.name.split('/').last;
+      await File('${dir.path}/$nome')
+          .writeAsBytes(f.content as List<int>);
+    }
+    // meta ganha o novo id
+    final metaFile = File('${dir.path}/meta.json');
+    var nome = 'Projeto importado';
+    var artista = '';
+    if (await metaFile.exists()) {
+      final meta = jsonDecode(await metaFile.readAsString())
+          as Map<String, dynamic>;
+      nome = meta['nome'] as String? ?? nome;
+      artista = meta['artista'] as String? ?? '';
+      meta['id'] = id;
+      await metaFile.writeAsString(jsonEncode(meta));
+    }
+    await carregarBiblioteca();
+    await abrirProjeto(Projeto(id, nome, artista, DateTime.now(), dir));
+  }
+
+  Future<void> exportarProjeto(Projeto p) async {
+    final zip = Archive();
+    await for (final e in p.dir.list()) {
+      if (e is File) {
+        final bytes = await e.readAsBytes();
+        zip.addFile(ArchiveFile(
+            e.path.split('/').last, bytes.length, bytes));
+      }
+    }
+    final docs = await getApplicationDocumentsDirectory();
+    final destino =
+        File('${docs.path}/${p.nome.replaceAll(RegExp(r"[^\w ]"), "")}.ouvirmp3');
+    await destino.writeAsBytes(ZipEncoder().encode(zip));
+    await SharePlus.instance.share(ShareParams(files: [XFile(destino.path)]));
+  }
+
+  Future<void> apagarProjeto(Projeto p) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Apagar projeto?'),
+        content: Text('“${p.nome}” e as trilhas serão apagadas do aparelho.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancelar')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Apagar')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await p.dir.delete(recursive: true);
+    await carregarBiblioteca();
+  }
+
+  Future<void> abrirProjeto(Projeto p, {bool novo = false}) async {
+    setState(() {
+      projeto = p;
+      analysis = null;
+      letra = [];
+      transpose = 0;
+      studySpeed = 1;
+      loopA = loopB = null;
+      tab = 0;
+      position = Duration.zero;
       for (var i = 0; i < 6; i++) {
-        final base = '${dir.path}/${stemNames[i].toLowerCase()}';
-        final arquivo =
-            await File('$base.mp3').exists() ? '$base.mp3' : '$base.wav';
-        if (!await File(arquivo).exists()) { ok = false; break; }
-        await players[i].setFilePath(arquivo);
+        stemPronta[i] = false;
+        muted[i] = false;
+        solo[i] = false;
+        volumes[i] = 0.8;
       }
-      if (ok) {
-        setState(() {
-          stemsReady = true;
-          duration = players[0].duration ?? Duration.zero;
-        });
-        applyVolumes();
-        say('Trilhas da última separação restauradas. Aperte o play.');
-        return;
-      }
+    });
+    await originalPlayer.setFilePath('${p.dir.path}/musica.mp3');
+    // restaura meta salva
+    final metaFile = File('${p.dir.path}/meta.json');
+    if (await metaFile.exists()) {
+      try {
+        final meta = jsonDecode(await metaFile.readAsString())
+            as Map<String, dynamic>;
+        transpose = meta['transpose'] as int? ?? 0;
+        final vols = (meta['volumes'] as List?)?.cast<num>();
+        if (vols != null) {
+          for (var i = 0; i < min(6, vols.length); i++) {
+            volumes[i] = vols[i].toDouble();
+          }
+        }
+        letra = [
+          for (final l in (meta['letra'] as List? ?? []))
+            LinhaLetra((l['inicio'] as num).toDouble(),
+                (l['fim'] as num).toDouble(), l['texto'] as String)
+        ];
+        final a = meta['analise'] as Map<String, dynamic>?;
+        if (a != null) {
+          analysis = Analysis(
+            (a['duration'] as num).toDouble(),
+            (a['bpm'] as num).toDouble(),
+            (a['beats'] as List).cast<num>().map((e) => e.toDouble()).toList(),
+            [
+              for (final s in (a['segments'] as List))
+                ChordSeg(
+                  (s['start'] as num).toDouble(),
+                  (s['end'] as num).toDouble(),
+                  s['chord'] as String,
+                  s['root'] as int,
+                  s['suffix'] as String,
+                  (s['confidence'] as num).toDouble(),
+                  s['bassPc'] as int,
+                  (s['bassShare'] as num).toDouble(),
+                )
+            ],
+            a['keyName'] as String,
+            a['keyShort'] as String,
+          );
+          metroBpm = analysis!.bpm.roundToDouble();
+        }
+      } catch (_) {}
     }
-    applyVolumes();
-    say('Última música restaurada. Analisando…');
-    analisar();
-  }
-
-  void say(String s) => setState(() {
-        status = s;
-        log.insert(0, s);
-      });
-
-  void applyVolumes() {
-    final anySolo = solo.any((s) => s);
     for (var i = 0; i < 6; i++) {
-      final audible = stemsReady && !muted[i] && (!anySolo || solo[i]);
-      players[i].setVolume(audible ? volumes[i] : 0);
+      final f = File('${p.dir.path}/${stemFiles[i]}.mp3');
+      if (await f.exists()) {
+        await players[i].setFilePath(f.path);
+        stemPronta[i] = true;
+      }
     }
-    originalPlayer.setVolume(stemsReady ? 0 : 1);
+    setState(() {});
+    applyVolumes();
+    applyAudio();
+    if (analysis == null) await analisar();
+    if (novo) {
+      await salvarMeta();
+      separarNuvem();
+    }
   }
 
-  Future<void> togglePlay() async {
-    final all = stemsReady ? players : [originalPlayer];
-    if (playing) {
-      for (final p in all) {
-        await p.pause();
-      }
-    } else {
-      // realinha todo mundo antes de tocar
-      final pos = position;
-      for (final p in all) {
-        await p.seek(pos);
-      }
-      for (final p in all) {
-        p.play();
-      }
+  Future<void> fecharProjeto() async {
+    await salvarMeta();
+    for (final p in players) {
+      await p.pause();
     }
-    setState(() => playing = !playing);
+    await originalPlayer.pause();
+    setState(() => projeto = null);
+    await carregarBiblioteca();
   }
 
-  Future<void> seekAll(Duration d) async {
-    final all = stemsReady ? players : [originalPlayer];
-    for (final p in all) {
-      await p.seek(d);
-    }
-    setState(() => position = d);
-  }
+  // ---------- analise local (tom, BPM, acordes) ----------
 
   Future<void> analisar() async {
-    if (mp3Path == null || analyzing) return;
-    setState(() => analyzing = true);
+    final p = projeto;
+    if (p == null) return;
+    setState(() => etapa = 'Analisando tom, andamento e acordes…');
     try {
       final decoded = await channel.invokeMapMethod<String, dynamic>(
         'decode',
-        {'path': mp3Path, 'maxSeconds': 600, 'targetRate': 22050, 'mono': true},
+        {
+          'path': '${p.dir.path}/musica.mp3',
+          'maxSeconds': 600,
+          'targetRate': 22050,
+          'mono': true,
+        },
       );
       final bytes = await File(decoded!['path'] as String).readAsBytes();
       final frames = min(decoded['frames'] as int, bytes.length ~/ 4);
@@ -227,24 +425,188 @@ class _HomePageState extends State<HomePage> {
       setState(() {
         analysis = result;
         metroBpm = result.bpm.roundToDouble();
+        etapa = '';
       });
-      say('Tom ${result.keyName} · ${result.bpm.round()} BPM · '
-          '${result.segments.length} acordes. Toque em Separar quando quiser.');
+      await salvarMeta();
     } catch (e) {
-      say('Não consegui analisar: $e');
+      setState(() => etapa = 'Não consegui analisar os acordes.');
+    }
+  }
+
+  // ---------- separacao na nuvem (progressiva) ----------
+
+  Future<dynamic> nuvemGet(String caminho) async {
+    final cliente = HttpClient();
+    final req = await cliente.getUrl(Uri.parse('$nuvemUrl$caminho'));
+    req.headers.set('x-senha', nuvemSenha);
+    final resp = await req.close();
+    final bytes = await resp.fold<BytesBuilder>(
+        BytesBuilder(), (b, parte) => b..add(parte));
+    cliente.close();
+    if (resp.statusCode != 200) {
+      throw Exception('nuvem respondeu ${resp.statusCode}');
+    }
+    return bytes.toBytes();
+  }
+
+  Future<void> separarNuvem() async {
+    final p = projeto;
+    if (p == null || separando) return;
+    setState(() {
+      separando = true;
+      etapa = 'Enviando a música pra nuvem…';
+    });
+    await WakelockPlus.enable();
+    await channel.invokeMethod('bgStart', {'nome': p.nome, 'motor': 'nuvem'});
+    final relogio = Stopwatch()..start();
+    try {
+      final dados = await File('${p.dir.path}/musica.mp3').readAsBytes();
+      const fronteira = '----ouvirmp3fronteira';
+      final corpo = BytesBuilder()
+        ..add(('--$fronteira\r\n'
+                'Content-Disposition: form-data; name="arquivo"; '
+                'filename="musica.mp3"\r\n'
+                'Content-Type: audio/mpeg\r\n\r\n')
+            .codeUnits)
+        ..add(dados)
+        ..add('\r\n--$fronteira--\r\n'.codeUnits);
+      final cliente = HttpClient();
+      final req =
+          await cliente.postUrl(Uri.parse('$nuvemUrl/trabalho'));
+      req.headers.set('x-senha', nuvemSenha);
+      req.headers.set(
+          'content-type', 'multipart/form-data; boundary=$fronteira');
+      req.add(corpo.toBytes());
+      final resp = await req.close();
+      final respBytes = await resp.fold<BytesBuilder>(
+          BytesBuilder(), (b, parte) => b..add(parte));
+      cliente.close();
+      if (resp.statusCode != 200) {
+        throw Exception('envio recusado (${resp.statusCode})');
+      }
+      final jobId =
+          (jsonDecode(utf8.decode(respBytes.toBytes())) as Map)['id'];
+      final baixadas = <String>{};
+      while (true) {
+        await Future.delayed(const Duration(seconds: 4));
+        final statusBytes = await nuvemGet('/trabalho/$jobId');
+        final status =
+            jsonDecode(utf8.decode(statusBytes as List<int>)) as Map;
+        final fase = status['fase'] as String;
+        final prontos = (status['prontos'] as List).cast<String>();
+        // baixa cada trilha assim que fica pronta: ja da pra ouvir
+        for (final nome in prontos) {
+          if (baixadas.contains(nome)) continue;
+          if (nome == 'letra') {
+            final lb = await nuvemGet('/arquivo/$jobId/letra.json');
+            final lista = jsonDecode(utf8.decode(lb as List<int>)) as List;
+            setState(() {
+              letra = [
+                for (final l in lista)
+                  LinhaLetra((l['inicio'] as num).toDouble(),
+                      (l['fim'] as num).toDouble(), l['texto'] as String)
+              ];
+            });
+          } else {
+            final tb = await nuvemGet('/arquivo/$jobId/$nome.mp3');
+            final caminho = '${p.dir.path}/$nome.mp3';
+            await File(caminho).writeAsBytes(tb as List<int>);
+            final i = stemFiles.indexOf(nome);
+            await players[i].setFilePath(caminho);
+            await players[i].seek(position);
+            if (playing) players[i].play();
+            setState(() => stemPronta[i] = true);
+            applyVolumes();
+            applyAudio();
+          }
+          baixadas.add(nome);
+        }
+        final seg = relogio.elapsed.inSeconds;
+        setState(() {
+          etapa = switch (fase) {
+            'na fila' => 'Na fila da nuvem… ${seg}s',
+            'separando' =>
+              'Separando na nuvem… ${seg}s · ${baixadas.length} de 6 trilhas',
+            'letra' => 'Reconhecendo a letra… ${seg}s',
+            'pronto' => '',
+            _ => etapa,
+          };
+        });
+        if (fase == 'pronto') break;
+        if (fase == 'erro') {
+          throw Exception(status['erro'] ?? 'erro na nuvem');
+        }
+        if (relogio.elapsed.inMinutes > 10) {
+          throw Exception('demorou demais');
+        }
+      }
+      p.separado = true;
+      await salvarMeta();
+      setState(() => etapa =
+          'Pronto em ${relogio.elapsed.inSeconds}s. Aperte o play!');
+    } catch (e) {
+      setState(() => etapa =
+          'Não consegui separar agora. Confira a internet e tente de novo.');
     } finally {
-      setState(() => analyzing = false);
+      await WakelockPlus.disable();
+      await channel.invokeMethod('bgStop');
+      setState(() => separando = false);
+    }
+  }
+
+  // ---------- audio: volumes, tom, velocidade ----------
+
+  void applyVolumes() {
+    final anySolo = solo.any((s) => s);
+    for (var i = 0; i < 6; i++) {
+      final audible =
+          stemPronta[i] && !muted[i] && (!anySolo || solo[i]);
+      players[i].setVolume(audible ? volumes[i] : 0);
+    }
+    // original toca ate as 6 trilhas chegarem
+    originalPlayer.setVolume(stemPronta.every((p) => p) ? 0 : 1);
+  }
+
+  void applyAudio() {
+    final velocidade =
+        (studySpeed * metroBpm / bpmOriginal).clamp(0.25, 3.0);
+    final tom = pow(2, transpose / 12).toDouble();
+    for (final p in [...players, originalPlayer]) {
+      p.setSpeed(velocidade);
+      p.setPitch(tom);
+    }
+  }
+
+  Future<void> togglePlay() async {
+    final todos = [originalPlayer, ...players];
+    if (playing) {
+      for (final p in todos) {
+        p.pause();
+      }
+    } else {
+      for (final p in todos) {
+        await p.seek(position);
+      }
+      for (final p in todos) {
+        p.play();
+      }
+    }
+  }
+
+  Future<void> seekAll(Duration d) async {
+    setState(() => position = d);
+    for (final p in [originalPlayer, ...players]) {
+      await p.seek(d);
     }
   }
 
   String transposed(ChordSeg seg) {
-    final root = (seg.root + transpose) % 12;
-    var name = noteNames[root < 0 ? root + 12 : root] + seg.suffix;
+    int norm(int v) => ((v % 12) + 12) % 12;
+    var name = noteNames[norm(seg.root + transpose)] + seg.suffix;
     if (seg.bassShare >= 0.6 && seg.bassPc != seg.root) {
-      final rel = (seg.bassPc - seg.root) % 12;
+      final rel = norm(seg.bassPc - seg.root);
       if (rel == 3 || rel == 4 || rel == 7) {
-        final bass = (seg.bassPc + transpose) % 12;
-        name += '/${noteNames[bass < 0 ? bass + 12 : bass]}';
+        name += '/${noteNames[norm(seg.bassPc + transpose)]}';
       }
     }
     return name;
@@ -260,312 +622,211 @@ class _HomePageState extends State<HomePage> {
     return a.segments.length - 1;
   }
 
-  Future<File> modelFile() async {
-    final dir = await getApplicationDocumentsDirectory();
-    final f = File('${dir.path}/htdemucs_6s_fp16.onnx');
-    if (await f.exists() && await f.length() > 100000000) return f;
-    say('Baixando o modelo de 136 MB (só desta vez)…');
-    final client = HttpClient();
-    final req = await client.getUrl(Uri.parse(modelUrl));
-    final resp = await req.close();
-    final sink = f.openWrite();
-    var got = 0;
-    await for (final chunk in resp) {
-      sink.add(chunk);
-      got += chunk.length;
-      if (got % (10 * 1024 * 1024) < chunk.length) {
-        say('Baixando o modelo: ${(got / 1048576).toStringAsFixed(0)} MB');
-      }
+  int get currentLyricIndex {
+    final t = position.inMilliseconds / 1000;
+    for (var i = 0; i < letra.length; i++) {
+      if (t >= letra[i].inicio && t < letra[i].fim) return i;
     }
-    await sink.close();
-    client.close();
-    return f;
-  }
-
-  OrtProvider providerEnum() {
-    switch (provider) {
-      case 'XNNPACK':
-        return OrtProvider.XNNPACK;
-      case 'CPU':
-        return OrtProvider.CPU;
-      default:
-        return OrtProvider.NNAPI;
-    }
-  }
-
-
-  Future<void> separarNuvem() async {
-    if (mp3Path == null || busy) return;
-    setState(() {
-      busy = true;
-      progress = 0;
-      stemsReady = false;
-    });
-    await WakelockPlus.enable();
-    await channel.invokeMethod('bgStart', {'nome': mp3Name, 'motor': 'nuvem'});
-    final relogio = Stopwatch()..start();
-    final timer = Timer.periodic(const Duration(seconds: 5), (_) {
-      if (mounted && busy) {
-        say('Separando na nuvem… ${relogio.elapsed.inSeconds} s '
-            '(a primeira vez liga a placa de vídeo, ~1–2 min).');
-      }
-    });
-    try {
-      say('Enviando a música pra nuvem…');
-      final bytes = await File(mp3Path!).readAsBytes();
-      const fronteira = '----ouvirmp3fronteira';
-      final corpo = BytesBuilder()
-        ..add('--$fronteira\r\n'
-                'Content-Disposition: form-data; name="arquivo"; '
-                'filename="musica.mp3"\r\n'
-                'Content-Type: audio/mpeg\r\n\r\n'
-            .codeUnits)
-        ..add(bytes)
-        ..add('\r\n--$fronteira--\r\n'.codeUnits);
-      final cliente = HttpClient();
-      final req = await cliente.postUrl(Uri.parse(nuvemUrl));
-      req.headers.set('x-senha', nuvemSenha);
-      req.headers.set('content-type',
-          'multipart/form-data; boundary=$fronteira');
-      req.add(corpo.toBytes());
-      final resp = await req.close();
-      final zipBytes = await resp.fold<BytesBuilder>(
-          BytesBuilder(), (b, parte) => b..add(parte));
-      cliente.close();
-      if (resp.statusCode != 200) {
-        throw Exception('nuvem respondeu ${resp.statusCode}');
-      }
-      say('Baixou as trilhas. Preparando o mixer…');
-      final arquivo = ZipDecoder().decodeBytes(zipBytes.toBytes());
-      final dir = await getApplicationDocumentsDirectory();
-      for (var i = 0; i < 6; i++) {
-        final nome = '${stemNames[i].toLowerCase()}.mp3';
-        final entrada = arquivo.files.firstWhere((f) => f.name == nome);
-        final caminho = '${dir.path}/$nome';
-        await File(caminho).writeAsBytes(entrada.content as List<int>);
-        await players[i].setFilePath(caminho);
-        await players[i].seek(Duration.zero);
-      }
-      setState(() {
-        stemsReady = true;
-        position = Duration.zero;
-        duration = players[0].duration ?? Duration.zero;
-      });
-      applyVolumes();
-      say('PRONTO na nuvem em ${relogio.elapsed.inSeconds} s. '
-          'Aperte o play e mexa no mixer.');
-    } catch (e) {
-      say('ERRO na nuvem: $e');
-    } finally {
-      timer.cancel();
-      await WakelockPlus.disable();
-      await channel.invokeMethod('bgStop');
-      setState(() => busy = false);
-      await saveState();
-    }
-  }
-
-  Future<void> separar() async {
-    if (mp3Path == null || busy) return;
-    setState(() {
-      busy = true;
-      progress = 0;
-      stemsReady = false;
-    });
-    final totalWatch = Stopwatch()..start();
-    try {
-      await WakelockPlus.enable();
-      await channel.invokeMethod('bgStart',
-          {'texto': 'Separando $mp3Name com $provider…'});
-      final model = await modelFile();
-      say('Decodificando o MP3…');
-      final decoded = await channel.invokeMapMethod<String, dynamic>(
-        'decode',
-        {'path': mp3Path, 'maxSeconds': scopeSeconds},
-      );
-      final rawPath = decoded!['path'] as String;
-      final frames = decoded['frames'] as int;
-      final bytes = await File(rawPath).readAsBytes();
-      final interleaved =
-          Float32List.view(bytes.buffer, bytes.offsetInBytes, frames * 2);
-
-      final ort = OnnxRuntime();
-      final sessionWatch = Stopwatch()..start();
-      final session = await ort.createSession(
-        model.path,
-        options: OrtSessionOptions(
-          intraOpNumThreads: 4,
-          interOpNumThreads: 1,
-          providers: [providerEnum(), OrtProvider.CPU],
-        ),
-      );
-      say('Sessão $provider aberta em '
-          '${(sessionWatch.elapsedMilliseconds / 1000).toStringAsFixed(1)} s');
-
-      final hop = (seg * 0.75).floor();
-      final starts = <int>[];
-      for (var s = 0; s < frames; s += hop) {
-        starts.add(min(s, max(0, frames - seg)));
-        if (s + seg >= frames) break;
-      }
-      final uniqueStarts = starts.toSet().toList();
-      final acc = List.generate(6, (_) => Float32List(2 * frames));
-      final weight = Float32List(frames);
-      final win = Float32List(seg);
-      for (var i = 0; i < seg; i++) {
-        win[i] = min(1.0, min(i, seg - 1 - i) / (seg / 4) + 0.001);
-      }
-
-      var done = 0;
-      for (final start in uniqueStarts) {
-        final segWatch = Stopwatch()..start();
-        final mix = Float32List(2 * seg);
-        final n = min(seg, frames - start);
-        for (var i = 0; i < n; i++) {
-          mix[i] = interleaved[(start + i) * 2];
-          mix[seg + i] = interleaved[(start + i) * 2 + 1];
-        }
-        final input = await OrtValue.fromList(mix, [1, 2, seg]);
-        final outputs = await session.run({'mix': input});
-        final out = outputs.values.first;
-        final data = await out.asFlattenedList();
-        for (var s = 0; s < 6; s++) {
-          final base = s * 2 * seg;
-          for (var i = 0; i < n; i++) {
-            final w = win[i];
-            acc[s][start + i] += (data[base + i] as num).toDouble() * w;
-            acc[s][frames + start + i] +=
-                (data[base + seg + i] as num).toDouble() * w;
-          }
-        }
-        for (var i = 0; i < n; i++) {
-          weight[start + i] += win[i];
-        }
-        await input.dispose();
-        await out.dispose();
-        done++;
-        final eta = segWatch.elapsedMilliseconds *
-            (uniqueStarts.length - done) /
-            1000;
-        setState(() => progress = done / uniqueStarts.length);
-        say('Separando… trecho $done de ${uniqueStarts.length} '
-            '(${(segWatch.elapsedMilliseconds / 1000).toStringAsFixed(1)} s, '
-            'faltam ~${eta.toStringAsFixed(0)} s)');
-      }
-      await session.close();
-
-      final dir = await getApplicationDocumentsDirectory();
-      for (var ui = 0; ui < 6; ui++) {
-        final s = stemModelIndex[ui];
-        final pcm = Int16List(2 * frames);
-        for (var i = 0; i < frames; i++) {
-          final w = weight[i] == 0 ? 1.0 : weight[i];
-          final l = (acc[s][i] / w).clamp(-1.0, 1.0);
-          final r = (acc[s][frames + i] / w).clamp(-1.0, 1.0);
-          pcm[i * 2] = (l * 32767).round();
-          pcm[i * 2 + 1] = (r * 32767).round();
-        }
-        final path = '${dir.path}/${stemNames[ui].toLowerCase()}.wav';
-        await File(path).writeAsBytes(wavBytes(pcm, frames));
-        // pré-carrega: quando tocar no play, já está pronto
-        await players[ui].setFilePath(path);
-        await players[ui].seek(Duration.zero);
-      }
-      setState(() {
-        stemsReady = true;
-        position = Duration.zero;
-        duration = Duration(milliseconds: (frames * 1000 / 44100).round());
-      });
-      applyVolumes();
-      say('PRONTO em ${(totalWatch.elapsedMilliseconds / 1000).toStringAsFixed(1)} s '
-          'com $provider. Aperte o play e mexa no mixer.');
-    } catch (e) {
-      say('ERRO: $e');
-    } finally {
-      await WakelockPlus.disable();
-      await channel.invokeMethod('bgStop');
-      setState(() => busy = false);
-      await saveState();
-    }
-  }
-
-  Uint8List wavBytes(Int16List pcm, int frames) {
-    final dataSize = frames * 4;
-    final b = BytesBuilder();
-    void str(String s) => b.add(s.codeUnits);
-    void u32(int v) =>
-        b.add((ByteData(4)..setUint32(0, v, Endian.little)).buffer.asUint8List());
-    void u16(int v) =>
-        b.add((ByteData(2)..setUint16(0, v, Endian.little)).buffer.asUint8List());
-    str('RIFF');
-    u32(36 + dataSize);
-    str('WAVEfmt ');
-    u32(16);
-    u16(1);
-    u16(2);
-    u32(44100);
-    u32(44100 * 4);
-    u16(4);
-    u16(16);
-    str('data');
-    u32(dataSize);
-    b.add(pcm.buffer.asUint8List(pcm.offsetInBytes, dataSize));
-    return b.toBytes();
+    return -1;
   }
 
   String fmt(Duration d) {
     final m = d.inMinutes;
-    final s = d.inSeconds % 60;
-    return '$m:${s.toString().padLeft(2, '0')}';
+    final s = (d.inSeconds % 60).toString().padLeft(2, '0');
+    return '$m:$s';
   }
 
-  void preset(String kind) {
-    setState(() {
-      for (var i = 0; i < 6; i++) {
-        muted[i] = false;
-        solo[i] = false;
-        volumes[i] = 1;
-      }
-      if (kind == 'karaoke') muted[0] = true; // sem voz
-      if (kind == 'voz') solo[0] = true;
-    });
-    applyVolumes();
-  }
+  // ---------- telas ----------
 
   @override
   Widget build(BuildContext context) {
+    return projeto == null ? _biblioteca() : _telaProjeto();
+  }
+
+  Widget _biblioteca() {
+    final visiveis = projetos
+        .where((p) =>
+            p.nome.toLowerCase().contains(busca.toLowerCase()) ||
+            p.artista.toLowerCase().contains(busca.toLowerCase()))
+        .toList();
+    return Scaffold(
+      body: SafeArea(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+              child: Row(
+                children: [
+                  const Text('Play',
+                      style: TextStyle(
+                          fontSize: 30, fontWeight: FontWeight.bold)),
+                  const Spacer(),
+                  Text(appVersion,
+                      style: TextStyle(color: Colors.grey.shade500)),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: superficie,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14)),
+                      ),
+                      onPressed: adicionarMusica,
+                      icon: const Icon(Icons.add),
+                      label: const Text('Adicionar música'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 6),
+              child: TextField(
+                decoration: InputDecoration(
+                  hintText: 'Buscar no repertório…',
+                  prefixIcon: const Icon(Icons.search),
+                  filled: true,
+                  fillColor: superficie,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+                onChanged: (v) => setState(() => busca = v),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 4),
+              child: Text('Todas (${visiveis.length})',
+                  style: TextStyle(color: Colors.grey.shade400)),
+            ),
+            Expanded(
+              child: carregandoBiblioteca
+                  ? const Center(child: CircularProgressIndicator())
+                  : visiveis.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(32),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.library_music,
+                                    size: 56, color: destaque),
+                                const SizedBox(height: 14),
+                                const Text(
+                                  'Nenhuma música ainda.\nToque em “Adicionar música”, '
+                                  'escolha o MP3 e a gente separa os '
+                                  'instrumentos, a cifra e a letra pra você.',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(fontSize: 16),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      : ListView.builder(
+                          itemCount: visiveis.length,
+                          itemBuilder: (_, i) {
+                            final p = visiveis[i];
+                            return ListTile(
+                              leading: Container(
+                                width: 52,
+                                height: 52,
+                                decoration: BoxDecoration(
+                                  color: superficie,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Icon(
+                                  p.separado
+                                      ? Icons.graphic_eq
+                                      : Icons.music_note,
+                                  color: destaque,
+                                ),
+                              ),
+                              title: Text(p.nome,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis),
+                              subtitle: Text(
+                                p.separado
+                                    ? 'Separado · pronto pra tocar'
+                                    : 'Ainda não separado',
+                                style:
+                                    TextStyle(color: Colors.grey.shade500),
+                              ),
+                              trailing: PopupMenuButton<String>(
+                                onSelected: (v) {
+                                  if (v == 'exportar') exportarProjeto(p);
+                                  if (v == 'apagar') apagarProjeto(p);
+                                },
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                      value: 'exportar',
+                                      child: Text(
+                                          'Compartilhar projeto (.ouvirmp3)')),
+                                  PopupMenuItem(
+                                      value: 'apagar',
+                                      child: Text('Apagar')),
+                                ],
+                              ),
+                              onTap: () => abrirProjeto(p),
+                            );
+                          },
+                        ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _telaProjeto() {
+    final p = projeto!;
     return Scaffold(
       body: SafeArea(
         child: Column(
           children: [
-            // cabeçalho estilo Moises
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+              padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
               child: Row(
                 children: [
-                  Container(
-                    width: 52,
-                    height: 52,
-                    decoration: BoxDecoration(
-                      color: accent.withValues(alpha: 0.25),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: const Icon(Icons.music_note, color: accent),
+                  IconButton(
+                    icon: const Icon(Icons.keyboard_arrow_down),
+                    tooltip: 'Voltar pra biblioteca',
+                    onPressed: fecharProjeto,
                   ),
-                  const SizedBox(width: 12),
+                  Container(
+                    width: 46,
+                    height: 46,
+                    decoration: BoxDecoration(
+                      color: superficie,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Icon(Icons.music_note, color: destaque),
+                  ),
+                  const SizedBox(width: 10),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        Text(p.nome,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 16, fontWeight: FontWeight.bold)),
                         Text(
-                          mp3Name.isEmpty ? 'Ouvir MP3' : mp3Name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              fontSize: 17, fontWeight: FontWeight.w600),
-                        ),
-                        Text(
-                          'Separador de instrumentos · $appVersion',
+                          analysis == null
+                              ? 'Analisando…'
+                              : 'Tom ${analysis!.keyName} · '
+                                  '${analysis!.bpm.round()} BPM',
                           style: TextStyle(
                               fontSize: 13, color: Colors.grey.shade400),
                         ),
@@ -573,222 +834,77 @@ class _HomePageState extends State<HomePage> {
                     ),
                   ),
                   IconButton(
-                    icon: const Icon(Icons.folder_open),
-                    tooltip: 'Escolher MP3',
-                    onPressed: busy
-                        ? null
-                        : () async {
-                            final picked = await FilePicker.pickFiles(
-                              type: FileType.audio,
-                            );
-                            final f = picked.isEmpty ? null : picked.single;
-                            if (f?.path != null) {
-                              setState(() {
-                                mp3Path = f!.path;
-                                mp3Name = f.name;
-                                stemsReady = false;
-                              });
-                              await originalPlayer.setFilePath(f!.path!);
-                              applyVolumes();
-                              say('MP3 escolhido. Analisando acordes…');
-                              analisar();
-                              await saveState();
-                            }
-                          },
+                    icon: const Icon(Icons.ios_share),
+                    tooltip: 'Compartilhar projeto',
+                    onPressed: () => exportarProjeto(p),
                   ),
                 ],
               ),
             ),
-            // controles de separação
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: Column(
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: SegmentedButton<String>(
-                          segments: const [
-                            ButtonSegment(
-                                value: 'NNAPI', label: Text('NNAPI ⚠')),
-                            ButtonSegment(
-                                value: 'XNNPACK', label: Text('XNNPACK')),
-                            ButtonSegment(
-                                value: 'CPU', label: Text('Processador')),
-                          ],
-                          selected: {provider},
-                          onSelectionChanged: busy
-                              ? null
-                              : (s) {
-                                  setState(() => provider = s.first);
-                                  saveState();
-                                },
-                        ),
+            if (analysis != null) _faixaAcordes(),
+            if (etapa.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+                child: Row(
+                  children: [
+                    if (separando)
+                      const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
                       ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: SegmentedButton<int>(
-                          segments: const [
-                            ButtonSegment(value: 60, label: Text('1 minuto')),
-                            ButtonSegment(
-                                value: 600, label: Text('Música toda')),
-                          ],
-                          selected: {scopeSeconds},
-                          onSelectionChanged: busy
-                              ? null
-                              : (s) {
-                                  setState(() => scopeSeconds = s.first);
-                                  saveState();
-                                },
-                        ),
+                    const SizedBox(width: 10),
+                    Expanded(child: Text(etapa)),
+                    if (!separando && !temTrilhas)
+                      TextButton(
+                        onPressed: separarNuvem,
+                        child: const Text('Tentar de novo'),
                       ),
-                      const SizedBox(width: 10),
-                      FilledButton(
-                        onPressed:
-                            (mp3Path == null || busy) ? null : separar,
-                        child: const Text('Separar'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.icon(
-                      onPressed:
-                          (mp3Path == null || busy) ? null : separarNuvem,
-                      icon: const Icon(Icons.cloud_upload),
-                      label: const Text('Separar rápido (nuvem)'),
-                    ),
-                  ),
-                  if (busy) ...[
-                    const SizedBox(height: 10),
-                    LinearProgressIndicator(value: progress),
                   ],
-                  const SizedBox(height: 6),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(status,
-                        style: TextStyle(
-                            fontSize: 13, color: Colors.grey.shade300)),
-                  ),
-                ],
+                ),
               ),
-            ),
-            const Divider(height: 1),
-            if (analysis != null) _chordStrip(),
-            Expanded(child: _tabBody()),
-            // transporte fixo
-            Container(
-              color: const Color(0xFF171724),
-              padding: const EdgeInsets.fromLTRB(16, 6, 16, 14),
-              child: Column(
-                children: [
-                  Row(
-                    children: [
-                      Text(fmt(position),
-                          style: const TextStyle(fontSize: 12)),
-                      Expanded(
-                        child: Slider(
-                          value: duration.inMilliseconds == 0
-                              ? 0
-                              : (position.inMilliseconds /
-                                      duration.inMilliseconds)
-                                  .clamp(0.0, 1.0),
-                          onChanged: (v) => seekAll(Duration(
-                              milliseconds:
-                                  (v * duration.inMilliseconds).round())),
-                        ),
-                      ),
-                      Text(fmt(duration),
-                          style: const TextStyle(fontSize: 12)),
-                    ],
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      IconButton(
-                        icon: const Icon(Icons.timer, size: 28),
-                        tooltip: 'Metrônomo',
-                        onPressed: _metroSheet,
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.replay_10, size: 30),
-                        onPressed: () =>
-                            seekAll(position - const Duration(seconds: 10)),
-                      ),
-                      const SizedBox(width: 18),
-                      FilledButton(
-                        style: FilledButton.styleFrom(
-                          shape: const CircleBorder(),
-                          padding: const EdgeInsets.all(18),
-                        ),
-                        onPressed: mp3Path == null ? null : togglePlay,
-                        child: Icon(playing ? Icons.pause : Icons.play_arrow,
-                            size: 32),
-                      ),
-                      const SizedBox(width: 18),
-                      IconButton(
-                        icon: const Icon(Icons.forward_10, size: 30),
-                        onPressed: () =>
-                            seekAll(position + const Duration(seconds: 10)),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            NavigationBar(
-              selectedIndex: tab,
-              onDestinationSelected: (i) => setState(() => tab = i),
-              destinations: const [
-                NavigationDestination(
-                    icon: Icon(Icons.tune), label: 'Mixer'),
-                NavigationDestination(
-                    icon: Icon(Icons.lyrics), label: 'Cifra'),
-                NavigationDestination(
-                    icon: Icon(Icons.grid_view), label: 'Compassos'),
-                NavigationDestination(
-                    icon: Icon(Icons.piano), label: 'Diagramas'),
-              ],
-            ),
+            Expanded(child: _abaAtual()),
+            _transporte(),
+            _barraAbas(),
           ],
         ),
       ),
     );
   }
 
-
-  Widget _chordStrip() {
+  Widget _faixaAcordes() {
     final a = analysis!;
-    final cur = currentSegIndex;
+    final atual = currentSegIndex;
     return SizedBox(
-      height: 54,
+      height: 58,
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         itemCount: a.segments.length,
         itemBuilder: (_, i) {
           final seg = a.segments[i];
-          final active = i == cur;
+          final largura = max(56.0, (seg.end - seg.start) * 26);
+          final ativo = i == atual;
           return GestureDetector(
             onTap: () =>
                 seekAll(Duration(milliseconds: (seg.start * 1000).round())),
             child: Container(
-              margin: const EdgeInsets.only(right: 6),
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              alignment: Alignment.center,
+              width: largura,
+              margin: const EdgeInsets.only(right: 4),
               decoration: BoxDecoration(
-                color: active ? Colors.white : const Color(0xFF262637),
+                color: ativo ? Colors.white : superficie,
                 borderRadius: BorderRadius.circular(8),
               ),
-              child: Text(transposed(seg),
-                  style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: active ? Colors.black : Colors.grey.shade300)),
+              alignment: Alignment.centerLeft,
+              padding: const EdgeInsets.only(left: 10),
+              child: Text(
+                transposed(seg),
+                style: TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.bold,
+                  color: ativo ? Colors.black : Colors.grey.shade300,
+                ),
+              ),
             ),
           );
         },
@@ -796,221 +912,300 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _tabBody() {
-    switch (tab) {
-      case 1:
-        return _cifraTab();
-      case 2:
-        return _compassosTab();
-      case 3:
-        return _diagramasTab();
-      default:
-        return _mixerTab();
-    }
-  }
+  Widget _abaAtual() => switch (tab) {
+        1 => _cifraTab(),
+        2 => _compassosTab(),
+        3 => _diagramasTab(),
+        _ => _mixerTab(),
+      };
 
   Widget _mixerTab() {
-    return Column(
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
-          child: Row(
-            children: [
-              const Text('Mixer',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-              const Spacer(),
-              ActionChip(
-                  label: const Text('Karaokê'),
-                  onPressed: stemsReady ? () => preset('karaoke') : null),
-              const SizedBox(width: 8),
-              ActionChip(
-                  label: const Text('Só voz'),
-                  onPressed: stemsReady ? () => preset('voz') : null),
-              const SizedBox(width: 8),
-              ActionChip(
-                  label: const Text('Tudo'),
-                  onPressed: stemsReady ? () => preset('tudo') : null),
-            ],
-          ),
+        Row(
+          children: [
+            _presetBtn('Karaokê', () {
+              setState(() {
+                muted[0] = true;
+                solo.fillRange(0, 6, false);
+              });
+              applyVolumes();
+            }),
+            const SizedBox(width: 8),
+            _presetBtn('Só a voz', () {
+              setState(() {
+                solo.fillRange(0, 6, false);
+                solo[0] = true;
+                muted[0] = false;
+              });
+              applyVolumes();
+            }),
+            const SizedBox(width: 8),
+            _presetBtn('Tudo', () {
+              setState(() {
+                muted.fillRange(0, 6, false);
+                solo.fillRange(0, 6, false);
+              });
+              applyVolumes();
+            }),
+          ],
         ),
-        Expanded(
-          child: ListView.builder(
-            itemCount: 6,
-            itemBuilder: (_, i) {
-              final dim = !stemsReady || muted[i];
-              return Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-                child: Row(
-                  children: [
-                    CircleAvatar(
-                      radius: 20,
-                      backgroundColor: dim
-                          ? Colors.grey.shade800
-                          : accent.withValues(alpha: 0.3),
-                      child: Icon(stemIcons[i],
-                          size: 20, color: dim ? Colors.grey : Colors.white),
-                    ),
-                    const SizedBox(width: 10),
-                    SizedBox(
-                      width: 74,
-                      child: Text(stemNames[i],
-                          style: TextStyle(
-                              color: dim ? Colors.grey : Colors.white)),
-                    ),
-                    Expanded(
-                      child: Slider(
-                        value: volumes[i],
-                        onChanged: stemsReady
-                            ? (v) {
-                                setState(() => volumes[i] = v);
-                                applyVolumes();
-                              }
-                            : null,
-                      ),
-                    ),
-                    _miniChip('M', muted[i], () {
-                      setState(() => muted[i] = !muted[i]);
-                      applyVolumes();
-                    }),
-                    const SizedBox(width: 6),
-                    _miniChip('S', solo[i], () {
-                      setState(() => solo[i] = !solo[i]);
-                      applyVolumes();
-                    }),
-                  ],
-                ),
-              );
-            },
+        const SizedBox(height: 10),
+        for (var i = 0; i < 6; i++) _linhaTrilha(i),
+        if (!temTrilhas && !separando)
+          Padding(
+            padding: const EdgeInsets.only(top: 18),
+            child: FilledButton.icon(
+              onPressed: separarNuvem,
+              icon: const Icon(Icons.cloud_upload),
+              label: const Text('Separar instrumentos na nuvem'),
+            ),
           ),
+        const SizedBox(height: 18),
+        const Text('Estudo',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            for (final v in [0.5, 0.75, 1.0])
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: ChoiceChip(
+                  label: Text('${v}x'),
+                  selected: studySpeed == v,
+                  onSelected: (_) {
+                    setState(() => studySpeed = v);
+                    applyAudio();
+                  },
+                ),
+              ),
+            const Spacer(),
+            TextButton(
+              onPressed: () => setState(() {
+                if (loopA == null) {
+                  loopA = position;
+                } else if (loopB == null) {
+                  loopB = position;
+                } else {
+                  loopA = loopB = null;
+                }
+              }),
+              child: Text(loopA == null
+                  ? 'Loop A–B'
+                  : loopB == null
+                      ? 'A ${fmt(loopA!)} · marcar B'
+                      : 'Loop ${fmt(loopA!)}–${fmt(loopB!)} ✕'),
+            ),
+          ],
         ),
       ],
     );
   }
 
-  Widget _emptyAnalysis(String texto) {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Text(
-          analyzing
-              ? 'Analisando a música…'
-              : (mp3Path == null
-                  ? 'Escolha um MP3 na pasta acima para ver $texto.'
-                  : 'Análise ainda não pronta.'),
-          textAlign: TextAlign.center,
-          style: TextStyle(color: Colors.grey.shade400),
+  Widget _presetBtn(String label, VoidCallback onTap) => Expanded(
+        child: OutlinedButton(
+          onPressed: temTrilhas ? onTap : null,
+          child: Text(label),
         ),
+      );
+
+  Widget _linhaTrilha(int i) {
+    final pronta = stemPronta[i];
+    final apagada = !pronta || muted[i];
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 74,
+            child: Column(
+              children: [
+                Icon(stemIcons[i],
+                    size: 28,
+                    color: apagada ? Colors.grey.shade700 : Colors.white),
+                Text(stemNames[i],
+                    style: TextStyle(
+                        fontSize: 12,
+                        color:
+                            apagada ? Colors.grey.shade700 : Colors.white)),
+              ],
+            ),
+          ),
+          Expanded(
+            child: Slider(
+              value: volumes[i],
+              onChanged: pronta
+                  ? (v) {
+                      setState(() => volumes[i] = v);
+                      applyVolumes();
+                    }
+                  : null,
+              onChangeEnd: (_) => salvarMeta(),
+            ),
+          ),
+          _botaoMS('Mudo', muted[i], pronta, () {
+            setState(() => muted[i] = !muted[i]);
+            applyVolumes();
+          }),
+          const SizedBox(width: 6),
+          _botaoMS('Solo', solo[i], pronta, () {
+            setState(() => solo[i] = !solo[i]);
+            applyVolumes();
+          }),
+        ],
       ),
     );
   }
 
+  Widget _botaoMS(String label, bool ativo, bool habilitado,
+          VoidCallback onTap) =>
+      SizedBox(
+        width: 52,
+        height: 48,
+        child: FilledButton(
+          style: FilledButton.styleFrom(
+            padding: EdgeInsets.zero,
+            backgroundColor: ativo ? destaque : superficie,
+            foregroundColor: ativo ? Colors.black : Colors.white,
+          ),
+          onPressed: habilitado ? onTap : null,
+          child: Text(label, style: const TextStyle(fontSize: 12)),
+        ),
+      );
+
   Widget _cifraTab() {
-    final a = analysis;
-    if (a == null) return _emptyAnalysis('a cifra');
-    final cur = currentSegIndex;
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
-          child: Row(
-            children: [
-              Text('Tom ${a.keyName} · ${a.bpm.round()} BPM',
-                  style: const TextStyle(fontWeight: FontWeight.w600)),
-              const Spacer(),
-              const Text('Transpor'),
-              IconButton(
-                  icon: const Icon(Icons.remove),
-                  onPressed: () => setState(() => transpose--)),
-              Text(transpose > 0 ? '+$transpose' : '$transpose'),
-              IconButton(
-                  icon: const Icon(Icons.add),
-                  onPressed: () => setState(() => transpose++)),
-            ],
-          ),
-        ),
-        Expanded(
-          child: ListView.builder(
-            itemCount: a.segments.length,
-            itemBuilder: (_, i) {
-              final seg = a.segments[i];
-              final active = i == cur;
-              return ListTile(
-                dense: true,
-                leading: Text(
-                    fmt(Duration(milliseconds: (seg.start * 1000).round())),
-                    style: TextStyle(color: Colors.grey.shade500)),
-                title: Text(transposed(seg),
+    if (analysis == null) return _vazio('Analisando os acordes…');
+    if (letra.isEmpty) {
+      return _vazio(separando
+          ? 'A letra chega junto com as trilhas…'
+          : 'Sem letra ainda. Separe na nuvem pra reconhecer a letra.');
+    }
+    final atual = currentLyricIndex;
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+      itemCount: letra.length,
+      itemBuilder: (_, i) {
+        final linha = letra[i];
+        final acordes = analysis!.segments
+            .where((s) => s.start >= linha.inicio - 0.5 && s.start < linha.fim)
+            .map(transposed)
+            .toList();
+        final ativa = i == atual;
+        return GestureDetector(
+          onTap: () =>
+              seekAll(Duration(milliseconds: (linha.inicio * 1000).round())),
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (acordes.isNotEmpty)
+                  Text(acordes.join('   '),
+                      style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.bold,
+                          color: ativa ? destaque : Colors.grey.shade500)),
+                Text(linha.texto,
                     style: TextStyle(
-                        fontSize: 22,
-                        fontWeight: FontWeight.bold,
-                        color: active ? accent : Colors.white)),
-                trailing: Text('${(seg.confidence * 100).round()}%',
-                    style: TextStyle(color: Colors.grey.shade500)),
-                onTap: () => seekAll(
-                    Duration(milliseconds: (seg.start * 1000).round())),
-              );
-            },
+                        fontSize: 27,
+                        fontWeight: FontWeight.w600,
+                        color: ativa ? Colors.white : Colors.grey.shade500)),
+              ],
+            ),
           ),
-        ),
-      ],
+        );
+      },
     );
   }
 
   Widget _compassosTab() {
     final a = analysis;
-    if (a == null) return _emptyAnalysis('os compassos');
-    final bars = (a.beats.length / 4).ceil();
+    if (a == null) return _vazio('Analisando os compassos…');
+    final compassos = <List<double>>[];
+    for (var i = 0; i + 3 < a.beats.length; i += 4) {
+      compassos.add(a.beats.sublist(i, i + 4));
+    }
     final t = position.inMilliseconds / 1000;
     return ListView.builder(
-      padding: const EdgeInsets.all(12),
-      itemCount: bars,
-      itemBuilder: (_, bar) {
-        final cells = <Widget>[];
-        for (var beat = 0; beat < 4; beat++) {
-          final idx = bar * 4 + beat;
-          if (idx >= a.beats.length) {
-            cells.add(const Expanded(child: SizedBox()));
-            continue;
-          }
-          final bt = a.beats[idx];
-          final seg = a.segments.firstWhere(
-              (sg) => bt >= sg.start - 0.01 && bt < sg.end,
-              orElse: () => a.segments.last);
-          final isStart = (seg.start - bt).abs() < 0.05;
-          final active = t >= bt &&
-              (idx + 1 >= a.beats.length || t < a.beats[idx + 1]);
-          cells.add(Expanded(
-            child: GestureDetector(
-              onTap: () =>
-                  seekAll(Duration(milliseconds: (bt * 1000).round())),
-              child: Container(
-                height: 52,
-                margin: const EdgeInsets.all(3),
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: active ? Colors.white : const Color(0xFF262637),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Text(isStart ? transposed(seg) : '',
-                    style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        color: active ? Colors.black : Colors.grey.shade300)),
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      itemCount: compassos.length,
+      itemBuilder: (_, c) {
+        final beats = compassos[c];
+        final fim = c + 1 < compassos.length
+            ? compassos[c + 1].first
+            : a.duration;
+        final texto = letra
+            .where((l) => l.inicio < fim && l.fim > beats.first)
+            .map((l) => l.texto)
+            .join(' ');
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('${c + 1}',
+                  style: TextStyle(color: Colors.grey.shade500)),
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  for (var b = 0; b < 4; b++)
+                    Expanded(
+                      child: GestureDetector(
+                        onTap: () => seekAll(Duration(
+                            milliseconds: (beats[b] * 1000).round())),
+                        child: Container(
+                          height: 64,
+                          margin: EdgeInsets.only(right: b < 3 ? 4 : 0),
+                          decoration: BoxDecoration(
+                            color: t >= beats[b] &&
+                                    t < (b < 3 ? beats[b + 1] : fim)
+                                ? Colors.white
+                                : superficie,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          alignment: Alignment.centerLeft,
+                          padding: const EdgeInsets.only(left: 10),
+                          child: Text(
+                            _acordeEm(beats[b]),
+                            style: TextStyle(
+                              fontSize: 19,
+                              fontWeight: FontWeight.bold,
+                              color: t >= beats[b] &&
+                                      t < (b < 3 ? beats[b + 1] : fim)
+                                  ? Colors.black
+                                  : Colors.grey.shade300,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
               ),
-            ),
-          ));
-        }
-        return Row(
-          children: [
-            SizedBox(
-                width: 28,
-                child: Text('${bar + 1}',
-                    style: TextStyle(color: Colors.grey.shade500))),
-            ...cells,
-          ],
+              if (texto.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(texto,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                          fontSize: 16, color: Colors.grey.shade400)),
+                ),
+            ],
+          ),
         );
       },
     );
+  }
+
+  String _acordeEm(double tempo) {
+    final a = analysis!;
+    for (final s in a.segments) {
+      if (tempo >= s.start - 0.05 && tempo < s.end) {
+        // só mostra na casa onde o acorde entra
+        return (tempo - s.start).abs() < 0.6 ? transposed(s) : '';
+      }
+    }
+    return '';
   }
 
   static const _shapes = <String, String>{
@@ -1021,156 +1216,231 @@ class _HomePageState extends State<HomePage> {
     'G': '320003', 'Gm': '355333', 'G7': '320001', 'Gmaj7': '320002',
     'A': 'x02220', 'Am': 'x02210', 'A7': 'x02020', 'Amaj7': 'x02120',
     'B': 'x24442', 'Bm': 'x24432', 'B7': 'x21202', 'Bmaj7': 'x24342',
+    'C#': 'x46664', 'C#m': 'x46654', 'D#': 'x68886', 'D#m': 'x68876',
+    'F#': '244322', 'F#m': '244222', 'G#': '466544', 'G#m': '466444',
+    'A#': 'x13331', 'A#m': 'x13321',
   };
 
-  Widget _diagram(String chord, bool active) {
-    final base = chord.split('/').first;
+  Widget _diagramasTab() {
+    final a = analysis;
+    if (a == null) return _vazio('Analisando os acordes…');
+    final i = currentSegIndex;
+    final atual = i >= 0 ? transposed(a.segments[i]) : '—';
+    final proximo =
+        i + 1 < a.segments.length ? transposed(a.segments[i + 1]) : '—';
+    return Center(
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          _diagrama(atual, true),
+          const SizedBox(width: 24),
+          _diagrama(proximo, false),
+        ],
+      ),
+    );
+  }
+
+  Widget _diagrama(String acorde, bool ativo) {
+    final base = acorde.split('/').first;
     final shape = _shapes[base];
     return Column(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Text(chord,
+        Text(acorde,
             style: TextStyle(
-                fontSize: 30,
+                fontSize: 32,
                 fontWeight: FontWeight.bold,
-                color: active ? Colors.white : Colors.grey.shade500)),
-        const SizedBox(height: 8),
+                color: ativo ? Colors.white : Colors.grey.shade500)),
+        const SizedBox(height: 10),
         Container(
-          width: 150,
-          height: 190,
+          width: 158,
+          height: 200,
           padding: const EdgeInsets.all(10),
           decoration: BoxDecoration(
-            color: active ? Colors.white : const Color(0xFF3A3A4A),
-            borderRadius: BorderRadius.circular(10),
+            color: ativo ? Colors.white : superficie,
+            borderRadius: BorderRadius.circular(12),
           ),
           child: shape == null
               ? Center(
                   child: Text('sem diagrama',
                       style: TextStyle(
-                          color: active ? Colors.black54 : Colors.grey)))
-              : CustomPaint(painter: _FretPainter(shape, active)),
+                          color: ativo ? Colors.black54 : Colors.grey)))
+              : CustomPaint(painter: _FretPainter(shape, ativo)),
         ),
       ],
     );
   }
 
-  Widget _diagramasTab() {
-    final a = analysis;
-    if (a == null) return _emptyAnalysis('os diagramas');
-    final cur = currentSegIndex;
-    final current = transposed(a.segments[cur]);
-    final next = cur + 1 < a.segments.length
-        ? transposed(a.segments[cur + 1])
-        : '—';
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [_diagram(current, true), _diagram(next, false)],
+  Widget _vazio(String texto) => Center(
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Text(texto,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 16)),
         ),
-        const SizedBox(height: 18),
-        Text('Acorde atual e próximo · violão',
-            style: TextStyle(color: Colors.grey.shade400)),
-      ],
+      );
+
+  Widget _transporte() {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 2, 16, 4),
+      child: Column(
+        children: [
+          Slider(
+            value: duration.inMilliseconds == 0
+                ? 0
+                : (position.inMilliseconds / duration.inMilliseconds)
+                    .clamp(0, 1),
+            onChanged: (v) => seekAll(Duration(
+                milliseconds: (v * duration.inMilliseconds).round())),
+          ),
+          Row(
+            children: [
+              Text(fmt(position),
+                  style: TextStyle(color: Colors.grey.shade400)),
+              const Spacer(),
+              Text('-${fmt(duration - position)}',
+                  style: TextStyle(color: Colors.grey.shade400)),
+            ],
+          ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              IconButton(
+                icon: Icon(Icons.timer,
+                    color: metroOn ? destaque : Colors.white),
+                tooltip: 'Metrônomo',
+                onPressed: _metroSheet,
+              ),
+              IconButton(
+                icon: const Icon(Icons.fast_rewind, size: 34),
+                onPressed: () => seekAll(position - const Duration(seconds: 10)),
+              ),
+              IconButton(
+                icon: Icon(playing ? Icons.pause : Icons.play_arrow,
+                    size: 46),
+                onPressed: togglePlay,
+              ),
+              IconButton(
+                icon: const Icon(Icons.fast_forward, size: 34),
+                onPressed: () => seekAll(position + const Duration(seconds: 10)),
+              ),
+              IconButton(
+                icon: const Icon(Icons.tag),
+                tooltip: 'Mudar o tom',
+                onPressed: _tomSheet,
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 
-  void _toggleMetro(bool on) {
-    metroTimer?.cancel();
-    setState(() => metroOn = on);
-    if (!on) return;
-    _click();
-    metroTimer = Timer.periodic(
-        Duration(milliseconds: (60000 / metroBpm).round()), (_) => _click());
+  Widget _barraAbas() {
+    const abas = [
+      (Icons.tune, 'Mixer'),
+      (Icons.lyrics, 'Cifra'),
+      (Icons.grid_view, 'Compassos'),
+      (Icons.piano, 'Diagramas'),
+    ];
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 2, 16, 12),
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      decoration: BoxDecoration(
+        color: superficie,
+        borderRadius: BorderRadius.circular(28),
+      ),
+      child: Row(
+        children: [
+          for (var i = 0; i < abas.length; i++)
+            Expanded(
+              child: GestureDetector(
+                onTap: () => setState(() => tab = i),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  decoration: BoxDecoration(
+                    color: tab == i
+                        ? destaque.withValues(alpha: 0.25)
+                        : Colors.transparent,
+                    borderRadius: BorderRadius.circular(22),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(abas[i].$1,
+                          color: tab == i ? destaque : Colors.grey),
+                      Text(abas[i].$2,
+                          style: TextStyle(
+                              fontSize: 11,
+                              color: tab == i ? destaque : Colors.grey)),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
-  Future<void> _click() async {
-    try {
-      final dir = await getApplicationDocumentsDirectory();
-      final f = File('${dir.path}/clique.wav');
-      if (!await f.exists()) {
-        final pcm = Int16List(2205);
-        for (var i = 0; i < pcm.length; i++) {
-          pcm[i] = (sin(2 * pi * 1800 * i / 44100) *
-                  20000 *
-                  (1 - i / pcm.length))
-              .round();
-        }
-        await f.writeAsBytes(wavBytes(pcm, 2205));
-      }
-      await clickPlayer.setFilePath(f.path);
-      await clickPlayer.play();
-    } catch (_) {}
-  }
+  // ---------- tom e metronomo ----------
 
-  void _metroSheet() {
-    showModalBottomSheet<void>(
+  void _tomSheet() {
+    showModalBottomSheet(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheet) => Padding(
-          padding: const EdgeInsets.all(20),
+      backgroundColor: superficie,
+      builder: (_) => StatefulBuilder(
+        builder: (context, setSheet) => Padding(
+          padding: const EdgeInsets.all(24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              const Text('Mudar o tom (cifra e som)',
+                  style:
+                      TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 16),
               Row(
+                mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  const Text('Metrônomo Inteligente',
-                      style:
-                          TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-                  const Spacer(),
-                  Switch(
-                    value: metroOn,
-                    onChanged: (v) {
-                      _toggleMetro(v);
+                  IconButton(
+                    icon: const Icon(Icons.remove, size: 34),
+                    onPressed: () {
+                      setState(() => transpose--);
                       setSheet(() {});
+                      applyAudio();
+                      salvarMeta();
+                    },
+                  ),
+                  SizedBox(
+                    width: 130,
+                    child: Text(
+                      transpose == 0
+                          ? 'Tom original'
+                          : '${transpose > 0 ? '+' : ''}$transpose meio${transpose.abs() == 1 ? '' : 's'}-tom${transpose.abs() == 1 ? '' : 's'}',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 18),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.add, size: 34),
+                    onPressed: () {
+                      setState(() => transpose++);
+                      setSheet(() {});
+                      applyAudio();
+                      salvarMeta();
                     },
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
-              Text('${metroBpm.round()} BPM',
-                  style: const TextStyle(
-                      fontSize: 36, fontWeight: FontWeight.bold)),
-              Row(
-                children: [
-                  IconButton(
-                      icon: const Icon(Icons.remove, size: 30),
-                      onPressed: () {
-                        setState(() => metroBpm--);
-                        setSheet(() {});
-                        if (metroOn) _toggleMetro(true);
-                      }),
-                  Expanded(
-                    child: Slider(
-                      value: metroBpm,
-                      min: 40,
-                      max: 200,
-                      onChanged: (v) {
-                        setState(() => metroBpm = v);
-                        setSheet(() {});
-                      },
-                      onChangeEnd: (_) {
-                        if (metroOn) _toggleMetro(true);
-                      },
-                    ),
-                  ),
-                  IconButton(
-                      icon: const Icon(Icons.add, size: 30),
-                      onPressed: () {
-                        setState(() => metroBpm++);
-                        setSheet(() {});
-                        if (metroOn) _toggleMetro(true);
-                      }),
-                ],
-              ),
-              if (analysis != null)
+              if (transpose != 0)
                 TextButton(
                   onPressed: () {
-                    setState(() => metroBpm = analysis!.bpm.roundToDouble());
+                    setState(() => transpose = 0);
                     setSheet(() {});
-                    if (metroOn) _toggleMetro(true);
+                    applyAudio();
+                    salvarMeta();
                   },
-                  child: const Text('Voltar ao original'),
+                  child: const Text('Voltar ao tom original'),
                 ),
             ],
           ),
@@ -1179,27 +1449,200 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _miniChip(String label, bool active, VoidCallback onTap) {
-    return InkWell(
-      onTap: stemsReady ? onTap : null,
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        width: 34,
-        height: 34,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: active ? accent : Colors.grey.shade800,
-          borderRadius: BorderRadius.circular(8),
+  String get nomeAndamento {
+    final b = metroBpm;
+    if (b < 60) return 'Largo';
+    if (b < 76) return 'Adagio';
+    if (b < 108) return 'Andante';
+    if (b < 132) return 'Moderato';
+    if (b < 168) return 'Allegro';
+    return 'Vivace';
+  }
+
+  void _metroSheet() {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: superficie,
+      builder: (_) => StatefulBuilder(
+        builder: (context, setSheet) => Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  const Text('Metrônomo Inteligente',
+                      style: TextStyle(
+                          fontSize: 18, fontWeight: FontWeight.bold)),
+                  const Spacer(),
+                  Switch(
+                    value: metroOn,
+                    onChanged: (v) {
+                      setState(() => metroOn = v);
+                      setSheet(() {});
+                      _ligarMetro();
+                    },
+                  ),
+                ],
+              ),
+              Row(
+                children: [
+                  const Text('Volume'),
+                  Expanded(
+                    child: Slider(
+                      value: metroVolume,
+                      onChanged: (v) {
+                        setState(() => metroVolume = v);
+                        setSheet(() {});
+                      },
+                    ),
+                  ),
+                  const Text('L & R'),
+                  SizedBox(
+                    width: 110,
+                    child: Slider(
+                      value: metroPan,
+                      min: -1,
+                      max: 1,
+                      onChanged: (v) {
+                        setState(() => metroPan = v);
+                        setSheet(() {});
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('Subdivisão')),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  for (final v in [0.5, 1.0, 2.0])
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ChoiceChip(
+                          label: Text('${v}x'),
+                          selected: subdiv == v,
+                          onSelected: (_) {
+                            setState(() => subdiv = v);
+                            setSheet(() {});
+                            _ligarMetro();
+                          },
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              Text(nomeAndamento,
+                  style: TextStyle(color: Colors.grey.shade400)),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.remove, size: 30),
+                    onPressed: () {
+                      setState(() => metroBpm--);
+                      setSheet(() {});
+                      applyAudio();
+                      _ligarMetro();
+                    },
+                  ),
+                  Container(
+                    width: 84,
+                    height: 84,
+                    decoration: const BoxDecoration(
+                        color: Colors.white, shape: BoxShape.circle),
+                    alignment: Alignment.center,
+                    child: Text('${metroBpm.round()}',
+                        style: const TextStyle(
+                            fontSize: 26,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.black)),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.add, size: 30),
+                    onPressed: () {
+                      setState(() => metroBpm++);
+                      setSheet(() {});
+                      applyAudio();
+                      _ligarMetro();
+                    },
+                  ),
+                ],
+              ),
+              const Text(
+                'Mudar o BPM muda a velocidade da música junto.',
+                style: TextStyle(fontSize: 13),
+              ),
+              TextButton(
+                onPressed: () {
+                  setState(() => metroBpm = bpmOriginal.roundToDouble());
+                  setSheet(() {});
+                  applyAudio();
+                  _ligarMetro();
+                },
+                child: const Text('Voltar ao original'),
+              ),
+            ],
+          ),
         ),
-        child: Text(label,
-            style: TextStyle(
-                fontWeight: FontWeight.bold,
-                color: active ? Colors.white : Colors.grey.shade300)),
       ),
     );
   }
-}
 
+  Future<void> _ligarMetro() async {
+    metroTimer?.cancel();
+    if (!metroOn) return;
+    // clique gerado na hora, com volume e pan escolhidos
+    final docs = await getApplicationDocumentsDirectory();
+    final caminho = '${docs.path}/clique.wav';
+    await File(caminho).writeAsBytes(_cliqueWav());
+    await clickPlayer.setFilePath(caminho);
+    final intervalo =
+        Duration(milliseconds: (60000 / metroBpm / subdiv).round());
+    metroTimer = Timer.periodic(intervalo, (_) async {
+      await clickPlayer.seek(Duration.zero);
+      clickPlayer.play();
+    });
+  }
+
+  Uint8List _cliqueWav() {
+    const taxa = 44100;
+    const amostras = 2205; // 50 ms
+    final pcm = Int16List(amostras * 2);
+    final volL = metroVolume * (metroPan > 0 ? 1 - metroPan : 1);
+    final volR = metroVolume * (metroPan < 0 ? 1 + metroPan : 1);
+    for (var i = 0; i < amostras; i++) {
+      final env = exp(-i / 500);
+      final s = sin(2 * pi * 1800 * i / taxa) * env;
+      pcm[i * 2] = (s * volL * 30000).round();
+      pcm[i * 2 + 1] = (s * volR * 30000).round();
+    }
+    final b = BytesBuilder();
+    void str(String s) => b.add(s.codeUnits);
+    void u32(int v) => b.add(
+        (ByteData(4)..setUint32(0, v, Endian.little)).buffer.asUint8List());
+    void u16(int v) => b.add(
+        (ByteData(2)..setUint16(0, v, Endian.little)).buffer.asUint8List());
+    str('RIFF');
+    u32(36 + amostras * 4);
+    str('WAVEfmt ');
+    u32(16);
+    u16(1);
+    u16(2);
+    u32(taxa);
+    u32(taxa * 4);
+    u16(4);
+    u16(16);
+    str('data');
+    u32(amostras * 4);
+    b.add(pcm.buffer.asUint8List());
+    return b.toBytes();
+  }
+}
 
 class _FretPainter extends CustomPainter {
   _FretPainter(this.shape, this.active);
@@ -1208,60 +1651,51 @@ class _FretPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final line = Paint()
-      ..color = active ? Colors.black87 : Colors.white70
-      ..strokeWidth = 1.4;
-    final dot = Paint()..color = active ? Colors.black : Colors.white;
-    final frets = shape.split('').map((c) => c == 'x' ? -1 : int.parse(c)).toList();
-    final maxFret = frets.reduce(max);
-    final baseFret = maxFret > 4 ? frets.where((f) => f > 0).reduce(min) : 1;
-    final w = size.width, h = size.height;
-    for (var sIdx = 0; sIdx < 6; sIdx++) {
-      final x = w * sIdx / 5;
-      canvas.drawLine(Offset(x, 14), Offset(x, h - 4), line);
+    final cor = active ? Colors.black : Colors.grey.shade300;
+    final linha = Paint()
+      ..color = cor
+      ..strokeWidth = 1.6;
+    final w = size.width;
+    final h = size.height;
+    final topo = h * 0.14;
+    final passoX = w / 5;
+    final passoY = (h - topo) / 5;
+    // casas e cordas
+    for (var i = 0; i < 6; i++) {
+      canvas.drawLine(
+          Offset(i * passoX, topo), Offset(i * passoX, h), linha);
     }
-    for (var f = 0; f <= 4; f++) {
-      final y = 14 + (h - 18) * f / 4;
-      canvas.drawLine(Offset(0, y), Offset(w, y),
-          Paint()
-            ..color = line.color
-            ..strokeWidth = f == 0 && baseFret == 1 ? 4 : 1.4);
+    for (var i = 0; i < 6; i++) {
+      canvas.drawLine(Offset(0, topo + i * passoY),
+          Offset(w, topo + i * passoY), linha);
     }
-    for (var sIdx = 0; sIdx < 6; sIdx++) {
-      final x = w * sIdx / 5;
-      final fret = frets[sIdx];
-      if (fret < 0) {
-        final tp = TextPainter(
-          text: TextSpan(
-              text: '×',
-              style: TextStyle(color: line.color, fontSize: 15)),
-          textDirection: TextDirection.ltr,
-        )..layout();
-        tp.paint(canvas, Offset(x - tp.width / 2, -4));
-      } else if (fret == 0) {
-        canvas.drawCircle(Offset(x, 5), 4,
-            Paint()
-              ..color = line.color
-              ..style = PaintingStyle.stroke
-              ..strokeWidth = 1.4);
+    final texto = TextPainter(textDirection: TextDirection.ltr);
+    const cordas = ['E', 'A', 'D', 'G', 'B', 'e'];
+    for (var i = 0; i < 6; i++) {
+      final ch = i < shape.length ? shape[i] : 'x';
+      if (ch == 'x' || ch == '0') {
+        texto.text = TextSpan(
+            text: ch == 'x' ? '×' : '○',
+            style: TextStyle(color: cor, fontSize: 15));
+        texto.layout();
+        texto.paint(
+            canvas, Offset(i * passoX - texto.width / 2, topo - 22));
       } else {
-        final rel = fret - baseFret + 1;
-        final y = 14 + (h - 18) * (rel - 0.5) / 4;
-        canvas.drawCircle(Offset(x, y), 9, dot);
+        final casa = int.parse(ch);
+        final centro =
+            Offset(i * passoX, topo + (casa - 0.5) * passoY);
+        canvas.drawCircle(
+            centro, 11, Paint()..color = cor);
       }
-    }
-    if (baseFret > 1) {
-      final tp = TextPainter(
-        text: TextSpan(
-            text: '$baseFret',
-            style: TextStyle(color: line.color, fontSize: 13)),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      tp.paint(canvas, const Offset(-2, 10));
+      texto.text = TextSpan(
+          text: cordas[i],
+          style: TextStyle(color: cor, fontSize: 11));
+      texto.layout();
+      texto.paint(canvas, Offset(i * passoX - texto.width / 2, h + 2));
     }
   }
 
   @override
-  bool shouldRepaint(covariant _FretPainter old) =>
+  bool shouldRepaint(_FretPainter old) =>
       old.shape != shape || old.active != active;
 }
