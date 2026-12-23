@@ -17,7 +17,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'analise.dart';
 
-const appVersion = 'v0.9';
+const appVersion = 'v0.10';
 const nuvemUrl =
     'https://ederssilva-apps--ouvir-mp3-separador-api.us-east.modal.run';
 const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
@@ -30,6 +30,18 @@ const stemFiles = ['voz', 'bateria', 'baixo', 'guitarra', 'piano', 'outros'];
 const stemIcons = [
   Icons.mic, Icons.album, Icons.graphic_eq,
   Icons.music_note, Icons.piano, Icons.more_horiz,
+];
+const extraNames = [
+  'Pad', 'Piano (gerado)', 'Baixo (gerado)', 'Bateria (gerada)',
+  '2ª voz', '3ª voz', 'Voz grave', 'Voz aguda',
+];
+const extraFiles = [
+  'pad', 'piano-gerado', 'baixo-gerado', 'bateria-gerada',
+  'segunda-voz', 'terca-voz', 'voz-grave', 'voz-aguda',
+];
+const extraIcons = [
+  Icons.waves, Icons.piano, Icons.graphic_eq, Icons.album,
+  Icons.mic, Icons.mic, Icons.record_voice_over, Icons.record_voice_over,
 ];
 
 Analysis _analyzeEntry(Float32List mono) => analyzeSamples(mono, 22050);
@@ -96,6 +108,11 @@ class _HomePageState extends State<HomePage> {
   final muted = List.filled(6, false);
   final solo = List.filled(6, false);
   final stemPronta = List.filled(6, false);
+  final extraPlayers = List.generate(8, (_) => AudioPlayer());
+  final extraPronta = List.filled(8, false);
+  final extraVolumes = List.filled(8, 0.0);
+  final extraMuted = List.filled(8, false);
+  bool gerando = false;
   bool separando = false;
   String etapa = '';
   double progresso = 0;
@@ -149,6 +166,9 @@ class _HomePageState extends State<HomePage> {
     }
     originalPlayer.dispose();
     clickPlayer.dispose();
+    for (final p in extraPlayers) {
+      p.dispose();
+    }
     super.dispose();
   }
 
@@ -417,6 +437,13 @@ class _HomePageState extends State<HomePage> {
         stemPronta[i] = true;
       }
     }
+    for (var i = 0; i < 8; i++) {
+      final f = File('${p.dir.path}/${extraFiles[i]}.mp3');
+      extraPronta[i] = await f.exists();
+      extraVolumes[i] = 0;
+      extraMuted[i] = false;
+      if (extraPronta[i]) await extraPlayers[i].setFilePath(f.path);
+    }
     setState(() {});
     applyVolumes();
     applyAudio();
@@ -606,6 +633,129 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Future<void> _baixarExtras(String jobId, List<String> nomes) async {
+    final p = projeto!;
+    final baixadas = <String>{};
+    while (true) {
+      await Future.delayed(const Duration(seconds: 3));
+      final statusBytes = await nuvemGet('/trabalho/$jobId');
+      final status =
+          jsonDecode(utf8.decode(statusBytes as List<int>)) as Map;
+      final prontos = (status['prontos'] as List).cast<String>();
+      for (final nome in prontos) {
+        if (baixadas.contains(nome) || !nomes.contains(nome)) continue;
+        final tb = await nuvemGet('/arquivo/$jobId/$nome.mp3');
+        final caminho = '${p.dir.path}/$nome.mp3';
+        await File(caminho).writeAsBytes(tb as List<int>);
+        final i = extraFiles.indexOf(nome);
+        await extraPlayers[i].setFilePath(caminho);
+        await extraPlayers[i].seek(position);
+        if (playing) extraPlayers[i].play();
+        setState(() {
+          extraPronta[i] = true;
+          extraVolumes[i] = 0.5;
+        });
+        applyVolumes();
+        applyAudio();
+        baixadas.add(nome);
+      }
+      setState(() {
+        progresso = baixadas.length / nomes.length;
+        etapa = 'Gerando… ${baixadas.length} de ${nomes.length} '
+            '(${(progresso * 100).round()}%)';
+      });
+      if (status['fase'] == 'pronto') break;
+      if (status['fase'] == 'erro') {
+        throw Exception(status['erro'] ?? 'erro');
+      }
+    }
+  }
+
+  Future<void> adicionarInstrumentos() async {
+    final p = projeto;
+    final a = analysis;
+    if (p == null || a == null || gerando) return;
+    setState(() {
+      gerando = true;
+      progresso = 0;
+      etapa = 'Gerando instrumentos seguindo a cifra…';
+    });
+    try {
+      final cliente = HttpClient();
+      final req =
+          await cliente.postUrl(Uri.parse('$nuvemUrl/acompanhamento'));
+      req.headers.set('x-senha', nuvemSenha);
+      req.headers.set('content-type', 'application/json');
+      req.add(utf8.encode(jsonEncode({
+        'duracao': a.duration,
+        'batidas': a.beats,
+        'acordes': [
+          for (final seg in a.segments)
+            {
+              'inicio': seg.start,
+              'fim': seg.end,
+              'raiz': (seg.root + transpose) % 12,
+              'sufixo': seg.suffix,
+            }
+        ],
+      })));
+      final resp = await req.close();
+      final bytes = await resp.fold<BytesBuilder>(
+          BytesBuilder(), (b, parte) => b..add(parte));
+      cliente.close();
+      final jobId =
+          (jsonDecode(utf8.decode(bytes.toBytes())) as Map)['id'];
+      await _baixarExtras(
+          jobId, ['pad', 'piano-gerado', 'baixo-gerado', 'bateria-gerada']);
+      setState(() => etapa = 'Instrumentos adicionados! Mexa nos volumes.');
+    } catch (e) {
+      setState(() => etapa = 'Não consegui gerar os instrumentos agora.');
+    } finally {
+      setState(() => gerando = false);
+    }
+  }
+
+  Future<void> adicionarVozes() async {
+    final p = projeto;
+    if (p == null || gerando || !stemPronta[0]) return;
+    setState(() {
+      gerando = true;
+      progresso = 0;
+      etapa = 'Gerando vozes de harmonia…';
+    });
+    try {
+      final dados = await File('${p.dir.path}/voz.mp3').readAsBytes();
+      const fronteira = '----ouvirmp3vozes';
+      final corpo = BytesBuilder()
+        ..add(('--$fronteira\r\n'
+                'Content-Disposition: form-data; name="arquivo"; '
+                'filename="voz.mp3"\r\n\r\n')
+            .codeUnits)
+        ..add(dados)
+        ..add('\r\n--$fronteira--\r\n'.codeUnits);
+      final cliente = HttpClient();
+      final req = await cliente.postUrl(Uri.parse('$nuvemUrl/vozes'));
+      req.headers.set('x-senha', nuvemSenha);
+      req.headers.set(
+          'content-type', 'multipart/form-data; boundary=$fronteira');
+      req.add(corpo.toBytes());
+      final resp = await req.close();
+      final bytes = await resp.fold<BytesBuilder>(
+          BytesBuilder(), (b, parte) => b..add(parte));
+      cliente.close();
+      final jobId =
+          (jsonDecode(utf8.decode(bytes.toBytes())) as Map)['id'];
+      await _baixarExtras(jobId,
+          ['segunda-voz', 'terca-voz', 'voz-grave', 'voz-aguda']);
+      setState(() => etapa =
+          'Vozes prontas! Suba o volume da 2ª/3ª voz ou troque o registro.');
+    } catch (e) {
+      setState(() => etapa = 'Não consegui gerar as vozes agora.');
+    } finally {
+      setState(() => gerando = false);
+    }
+  }
+
   // ---------- audio: volumes, tom, velocidade ----------
 
   void applyVolumes() {
@@ -617,20 +767,24 @@ class _HomePageState extends State<HomePage> {
     }
     // original toca ate as 6 trilhas chegarem
     originalPlayer.setVolume(stemPronta.every((p) => p) ? 0 : 1);
+    for (var i = 0; i < 8; i++) {
+      extraPlayers[i]
+          .setVolume(extraPronta[i] && !extraMuted[i] ? extraVolumes[i] : 0);
+    }
   }
 
   void applyAudio() {
     final velocidade =
         (studySpeed * metroBpm / bpmOriginal).clamp(0.25, 3.0);
     final tom = pow(2, transpose / 12).toDouble();
-    for (final p in [...players, originalPlayer]) {
+    for (final p in [...players, ...extraPlayers, originalPlayer]) {
       p.setSpeed(velocidade);
       p.setPitch(tom);
     }
   }
 
   Future<void> togglePlay() async {
-    final todos = [originalPlayer, ...players];
+    final todos = [originalPlayer, ...players, ...extraPlayers];
     if (playing) {
       for (final p in todos) {
         p.pause();
@@ -647,7 +801,7 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> seekAll(Duration d) async {
     setState(() => position = d);
-    for (final p in [originalPlayer, ...players]) {
+    for (final p in [originalPlayer, ...players, ...extraPlayers]) {
       await p.seek(d);
     }
   }
@@ -1039,6 +1193,35 @@ class _HomePageState extends State<HomePage> {
         ),
         const SizedBox(height: 10),
         for (var i = 0; i < 6; i++) _linhaTrilha(i),
+        if (extraPronta.any((p) => p)) ...[
+          const SizedBox(height: 14),
+          const Text('Adicionados',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          for (var i = 0; i < 8; i++)
+            if (extraPronta[i]) _linhaExtra(i),
+        ],
+        const SizedBox(height: 14),
+        Row(
+          children: [
+            Expanded(
+              child: FilledButton.icon(
+                onPressed:
+                    (analysis == null || gerando) ? null : adicionarInstrumentos,
+                icon: const Icon(Icons.add),
+                label: const Text('Instrumentos'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: FilledButton.icon(
+                onPressed:
+                    (!stemPronta[0] || gerando) ? null : adicionarVozes,
+                icon: const Icon(Icons.mic),
+                label: const Text('Vozes'),
+              ),
+            ),
+          ],
+        ),
         if (!temTrilhas && !separando)
           Padding(
             padding: const EdgeInsets.only(top: 18),
@@ -1137,6 +1320,40 @@ class _HomePageState extends State<HomePage> {
           const SizedBox(width: 6),
           _botaoMS('Solo', solo[i], pronta, () {
             setState(() => solo[i] = !solo[i]);
+            applyVolumes();
+          }),
+        ],
+      ),
+    );
+  }
+
+  Widget _linhaExtra(int i) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 74,
+            child: Column(
+              children: [
+                Icon(extraIcons[i], size: 28, color: destaque),
+                Text(extraNames[i],
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 11)),
+              ],
+            ),
+          ),
+          Expanded(
+            child: Slider(
+              value: extraVolumes[i],
+              onChanged: (v) {
+                setState(() => extraVolumes[i] = v);
+                applyVolumes();
+              },
+            ),
+          ),
+          _botaoMS('Mudo', extraMuted[i], true, () {
+            setState(() => extraMuted[i] = !extraMuted[i]);
             applyVolumes();
           }),
         ],
