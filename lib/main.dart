@@ -386,19 +386,6 @@ class _HomePageState extends State<HomePage> {
     final ext = caminho.split('.').last.toLowerCase();
     arquivoMusica = 'musica.$ext';
     await File(caminho).copy('${dir.path}/$arquivoMusica');
-    if (ext != 'mp3') {
-      try {
-        const canal = MethodChannel('separador/audio');
-        await canal.invokeMethod('converter', {
-          'entrada': '${dir.path}/$arquivoMusica',
-          'saida': '${dir.path}/musica.mp3',
-        });
-        await File('${dir.path}/$arquivoMusica').delete();
-        arquivoMusica = 'musica.mp3';
-      } catch (_) {
-        // mantem o original se a conversao falhar
-      }
-    }
     final nome = picked.first.name
         .replaceAll(RegExp(r'\.(mp3|wav|flac|m4a|mp4|mov|wma|ogg)$', caseSensitive: false), '');
     final p = Projeto(id, nome, '', DateTime.now(), dir);

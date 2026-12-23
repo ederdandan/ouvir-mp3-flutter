@@ -16,7 +16,6 @@ import kotlin.concurrent.thread
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.ffmpeg.FFmpeg
-import com.yausername.ffmpeg.FFmpegRequest
 
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -74,27 +73,6 @@ class MainActivity : FlutterActivity() {
                             }
                         }
                     }
-                } else if (call.method == "converter") {
-                    val entrada = call.argument<String>("entrada")!!
-                    val saida = call.argument<String>("saida")!!
-                    thread {
-                        try {
-                            FFmpeg.getInstance().init(applicationContext)
-                            val req = FFmpegRequest()
-                            req.addOption("-y")
-                            req.addOption("-i", entrada)
-                            req.addOption("-vn")
-                            req.addOption("-codec:a", "libmp3lame")
-                            req.addOption("-b:a", "192k")
-                            req.addOption(saida)
-                            FFmpeg.getInstance().execute(req)
-                            runOnUiThread { result.success(true) }
-                        } catch (e: Exception) {
-                            runOnUiThread {
-                                result.error("converter", e.message, null)
-                            }
-                        }
-                    }
                 } else {
                     result.notImplemented()
                 }
@@ -116,8 +94,9 @@ class MainActivity : FlutterActivity() {
         }
         require(track >= 0 && format != null) { "nenhuma trilha de audio" }
         extractor.selectTrack(track)
-        val sampleRate = format!!.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        var sampleRate = format!!.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        var pcmFloat = false
         val codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
         codec.configure(format, null, null, 0)
         codec.start()
@@ -144,19 +123,43 @@ class MainActivity : FlutterActivity() {
                 }
             }
             val outIdx = codec.dequeueOutputBuffer(info, 10000)
+            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val f = codec.outputFormat
+                if (f.containsKey(MediaFormat.KEY_SAMPLE_RATE))
+                    sampleRate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT))
+                    channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                if (f.containsKey(MediaFormat.KEY_PCM_ENCODING))
+                    pcmFloat = f.getInteger(MediaFormat.KEY_PCM_ENCODING) ==
+                        android.media.AudioFormat.ENCODING_PCM_FLOAT
+            }
             if (outIdx >= 0) {
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
                 val buf = codec.getOutputBuffer(outIdx)!!
                 buf.position(info.offset)
                 buf.limit(info.offset + info.size)
-                val shorts = buf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                val frames = shorts.remaining() / channels
-                val chunk = FloatArray(frames * 2)
-                for (i in 0 until frames) {
-                    val l = shorts.get(i * channels) / 32768f
-                    val r = if (channels > 1) shorts.get(i * channels + 1) / 32768f else l
-                    chunk[i * 2] = l
-                    chunk[i * 2 + 1] = r
+                val frames: Int
+                val chunk: FloatArray
+                if (pcmFloat) {
+                    val floats = buf.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                    frames = floats.remaining() / channels
+                    chunk = FloatArray(frames * 2)
+                    for (i in 0 until frames) {
+                        val l = floats.get(i * channels)
+                        val r = if (channels > 1) floats.get(i * channels + 1) else l
+                        chunk[i * 2] = l
+                        chunk[i * 2 + 1] = r
+                    }
+                } else {
+                    val shorts = buf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                    frames = shorts.remaining() / channels
+                    chunk = FloatArray(frames * 2)
+                    for (i in 0 until frames) {
+                        val l = shorts.get(i * channels) / 32768f
+                        val r = if (channels > 1) shorts.get(i * channels + 1) / 32768f else l
+                        chunk[i * 2] = l
+                        chunk[i * 2 + 1] = r
+                    }
                 }
                 pcm.add(chunk)
                 totalFrames += frames
