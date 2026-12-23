@@ -81,6 +81,52 @@ class MainActivity : FlutterActivity() {
                             }
                         }
                     }
+                } else if (call.method == "converterWav") {
+                    val entrada = call.argument<String>("entrada")!!
+                    val saida = call.argument<String>("saida")!!
+                    thread {
+                        try {
+                            val bruto = decodeToRaw(entrada, 3600, 44100, false)
+                            val rawFile = File(bruto["path"] as String)
+                            val frames = bruto["frames"] as Int
+                            val dados = rawFile.readBytes()
+                            FileOutputStream(saida).use { fos ->
+                                val cab = ByteBuffer.allocate(44)
+                                    .order(ByteOrder.LITTLE_ENDIAN)
+                                val bytesAudio = frames * 2 * 2
+                                cab.put("RIFF".toByteArray())
+                                cab.putInt(36 + bytesAudio)
+                                cab.put("WAVE".toByteArray())
+                                cab.put("fmt ".toByteArray())
+                                cab.putInt(16)
+                                cab.putShort(1)
+                                cab.putShort(2)
+                                cab.putInt(44100)
+                                cab.putInt(44100 * 4)
+                                cab.putShort(4)
+                                cab.putShort(16)
+                                cab.put("data".toByteArray())
+                                cab.putInt(bytesAudio)
+                                fos.write(cab.array())
+                                val floats = ByteBuffer.wrap(dados)
+                                    .order(ByteOrder.LITTLE_ENDIAN)
+                                    .asFloatBuffer()
+                                val pcm = ByteBuffer.allocate(bytesAudio)
+                                    .order(ByteOrder.LITTLE_ENDIAN)
+                                for (i in 0 until frames * 2) {
+                                    val v = (floats.get(i) * 32767)
+                                        .toInt().coerceIn(-32768, 32767)
+                                    pcm.putShort(v.toShort())
+                                }
+                                fos.write(pcm.array())
+                            }
+                            runOnUiThread { result.success(true) }
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                result.error("converterWav", e.message, null)
+                            }
+                        }
+                    }
                 } else {
                     result.notImplemented()
                 }
