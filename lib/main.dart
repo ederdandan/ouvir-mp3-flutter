@@ -17,7 +17,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'analise.dart';
 
-const appVersion = 'v0.8';
+const appVersion = 'v0.9';
 const nuvemUrl =
     'https://ederssilva-apps--ouvir-mp3-separador-api.us-east.modal.run';
 const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
@@ -98,6 +98,8 @@ class _HomePageState extends State<HomePage> {
   final stemPronta = List.filled(6, false);
   bool separando = false;
   String etapa = '';
+  double progresso = 0;
+  bool cifraSimples = false;
   int tab = 0;
   int transpose = 0;
   double studySpeed = 1;
@@ -134,6 +136,7 @@ class _HomePageState extends State<HomePage> {
       if (loopA != null && loopB != null && position >= loopB!) {
         seekAll(loopA!);
       }
+      if (playing && position.inSeconds % 5 == 0) salvarMeta();
     });
   }
 
@@ -197,6 +200,8 @@ class _HomePageState extends State<HomePage> {
       'artista': p.artista,
       'data': p.data.toIso8601String(),
       'transpose': transpose,
+      'posicao': position.inMilliseconds,
+      'cifraSimples': cifraSimples,
       'volumes': volumes,
       'letra': [
         for (final l in letra)
@@ -312,6 +317,35 @@ class _HomePageState extends State<HomePage> {
     await carregarBiblioteca();
   }
 
+  Future<void> renomearProjeto(Projeto p) async {
+    final ctrl = TextEditingController(text: p.nome);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Renomear projeto'),
+        content: TextField(controller: ctrl, autofocus: true),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancelar')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Salvar')),
+        ],
+      ),
+    );
+    if (ok != true || ctrl.text.trim().isEmpty) return;
+    p.nome = ctrl.text.trim();
+    final metaFile = File('${p.dir.path}/meta.json');
+    if (await metaFile.exists()) {
+      final meta =
+          jsonDecode(await metaFile.readAsString()) as Map<String, dynamic>;
+      meta['nome'] = p.nome;
+      await metaFile.writeAsString(jsonEncode(meta));
+    }
+    setState(() {});
+  }
+
   Future<void> abrirProjeto(Projeto p, {bool novo = false}) async {
     setState(() {
       projeto = p;
@@ -337,6 +371,8 @@ class _HomePageState extends State<HomePage> {
         final meta = jsonDecode(await metaFile.readAsString())
             as Map<String, dynamic>;
         transpose = meta['transpose'] as int? ?? 0;
+        cifraSimples = meta['cifraSimples'] as bool? ?? false;
+        position = Duration(milliseconds: meta['posicao'] as int? ?? 0);
         final vols = (meta['volumes'] as List?)?.cast<num>();
         if (vols != null) {
           for (var i = 0; i < min(6, vols.length); i++) {
@@ -384,6 +420,7 @@ class _HomePageState extends State<HomePage> {
     setState(() {});
     applyVolumes();
     applyAudio();
+    if (position > Duration.zero) await seekAll(position);
     if (analysis == null) await analisar();
     if (novo) {
       await salvarMeta();
@@ -476,7 +513,21 @@ class _HomePageState extends State<HomePage> {
       req.headers.set('x-senha', nuvemSenha);
       req.headers.set(
           'content-type', 'multipart/form-data; boundary=$fronteira');
-      req.add(corpo.toBytes());
+      final total = corpo.length;
+      req.contentLength = total;
+      var enviados = 0;
+      final bytesCorpo = corpo.toBytes();
+      const pedaco = 65536;
+      for (var i = 0; i < bytesCorpo.length; i += pedaco) {
+        final fim = min(i + pedaco, bytesCorpo.length);
+        req.add(bytesCorpo.sublist(i, fim));
+        enviados = fim;
+        final pct = enviados / total;
+        setState(() {
+          progresso = pct * 0.25;
+          etapa = 'Enviando a música… ${(pct * 100).round()}%';
+        });
+      }
       final resp = await req.close();
       final respBytes = await resp.fold<BytesBuilder>(
           BytesBuilder(), (b, parte) => b..add(parte));
@@ -523,6 +574,7 @@ class _HomePageState extends State<HomePage> {
         }
         final seg = relogio.elapsed.inSeconds;
         setState(() {
+          progresso = 0.25 + 0.75 * (baixadas.length / 7);
           etapa = switch (fase) {
             'na fila' => 'Na fila da nuvem… ${seg}s',
             'separando' =>
@@ -542,8 +594,8 @@ class _HomePageState extends State<HomePage> {
       }
       p.separado = true;
       await salvarMeta();
-      setState(() => etapa =
-          'Pronto em ${relogio.elapsed.inSeconds}s. Aperte o play!');
+      setState(() { progresso = 1; etapa =
+          'Pronto em ${relogio.elapsed.inSeconds}s. Aperte o play!'; });
     } catch (e) {
       setState(() => etapa =
           'Não consegui separar agora. Confira a internet e tente de novo.');
@@ -600,6 +652,16 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  String simplificar(String nome) {
+    if (!cifraSimples) return nome;
+    var n = nome.split('/').first;
+    n = n.replaceAll('maj7', '').replaceAll('sus4', '');
+    if (n.endsWith('m7')) n = n.substring(0, n.length - 1);
+    if (n.endsWith('7')) n = n.substring(0, n.length - 1);
+    if (n.endsWith('dim')) n = '${n.substring(0, n.length - 3)}m';
+    return n;
+  }
+
   String transposed(ChordSeg seg) {
     int norm(int v) => ((v % 12) + 12) % 12;
     var name = noteNames[norm(seg.root + transpose)] + seg.suffix;
@@ -609,7 +671,7 @@ class _HomePageState extends State<HomePage> {
         name += '/${noteNames[norm(seg.bassPc + transpose)]}';
       }
     }
-    return name;
+    return simplificar(name);
   }
 
   int get currentSegIndex {
@@ -766,12 +828,16 @@ class _HomePageState extends State<HomePage> {
                                 onSelected: (v) {
                                   if (v == 'exportar') exportarProjeto(p);
                                   if (v == 'apagar') apagarProjeto(p);
+                                  if (v == 'renomear') renomearProjeto(p);
                                 },
                                 itemBuilder: (_) => const [
                                   PopupMenuItem(
                                       value: 'exportar',
                                       child: Text(
                                           'Compartilhar projeto (.ouvirmp3)')),
+                                  PopupMenuItem(
+                                      value: 'renomear',
+                                      child: Text('Renomear')),
                                   PopupMenuItem(
                                       value: 'apagar',
                                       child: Text('Apagar')),
@@ -854,7 +920,27 @@ class _HomePageState extends State<HomePage> {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       ),
                     const SizedBox(width: 10),
-                    Expanded(child: Text(etapa)),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(etapa),
+                          if (separando) ...[
+                            const SizedBox(height: 6),
+                            LinearProgressIndicator(
+                              value: progresso,
+                              minHeight: 6,
+                              borderRadius: BorderRadius.circular(3),
+                            ),
+                            const SizedBox(height: 2),
+                            Text('${(progresso * 100).round()}%',
+                                style: TextStyle(
+                                    fontSize: 12,
+                                    color: Colors.grey.shade400)),
+                          ],
+                        ],
+                      ),
+                    ),
                     if (!separando && !temTrilhas)
                       TextButton(
                         onPressed: separarNuvem,
@@ -1076,47 +1162,159 @@ class _HomePageState extends State<HomePage> {
 
   Widget _cifraTab() {
     if (analysis == null) return _vazio('Analisando os acordes…');
-    if (letra.isEmpty) {
-      return _vazio(separando
-          ? 'A letra chega junto com as trilhas…'
-          : 'Sem letra ainda. Separe na nuvem pra reconhecer a letra.');
-    }
-    final atual = currentLyricIndex;
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-      itemCount: letra.length,
-      itemBuilder: (_, i) {
-        final linha = letra[i];
-        final acordes = analysis!.segments
-            .where((s) => s.start >= linha.inicio - 0.5 && s.start < linha.fim)
-            .map(transposed)
+    final intro = letra.isEmpty
+        ? analysis!.segments
+        : analysis!.segments
+            .where((s) => s.end <= letra.first.inicio + 0.5)
             .toList();
-        final ativa = i == atual;
-        return GestureDetector(
-          onTap: () =>
-              seekAll(Duration(milliseconds: (linha.inicio * 1000).round())),
-          child: Padding(
-            padding: const EdgeInsets.only(bottom: 18),
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+          child: Row(
+            children: [
+              ChoiceChip(
+                label: const Text('Simplificada'),
+                selected: cifraSimples,
+                onSelected: (_) {
+                  setState(() => cifraSimples = true);
+                  salvarMeta();
+                },
+              ),
+              const SizedBox(width: 8),
+              ChoiceChip(
+                label: const Text('Completa'),
+                selected: !cifraSimples,
+                onSelected: (_) {
+                  setState(() => cifraSimples = false);
+                  salvarMeta();
+                },
+              ),
+              const Spacer(),
+              IconButton(
+                icon: const Icon(Icons.copy),
+                tooltip: 'Copiar cifra com letra',
+                onPressed: () {
+                  Clipboard.setData(
+                      ClipboardData(text: _cifraTexto()));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Cifra copiada!')),
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: letra.isEmpty
+              ? _vazio(separando
+                  ? 'A letra chega junto com as trilhas…'
+                  : 'Sem letra ainda. Separe na nuvem pra reconhecer a letra.')
+              : ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+                  itemCount: letra.length + (intro.isNotEmpty ? 1 : 0),
+                  itemBuilder: (_, idx) {
+                    if (intro.isNotEmpty && idx == 0) {
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 22),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('Introdução',
+                                style: TextStyle(
+                                    fontSize: 15,
+                                    color: Colors.grey.shade500)),
+                            const SizedBox(height: 4),
+                            Text(
+                              intro.map(transposed).join('  '),
+                              style: const TextStyle(
+                                  fontSize: 21,
+                                  fontWeight: FontWeight.bold,
+                                  color: destaque),
+                            ),
+                          ],
+                        ),
+                      );
+                    }
+                    final i = intro.isNotEmpty ? idx - 1 : idx;
+                    final linha = letra[i];
+                    final ativa = i == currentLyricIndex;
+                    final acordes = analysis!.segments
+                        .where((s) =>
+                            s.start >= linha.inicio - 0.5 &&
+                            s.start < linha.fim)
+                        .toList();
+                    return GestureDetector(
+                      onTap: () => seekAll(Duration(
+                          milliseconds: (linha.inicio * 1000).round())),
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 20),
+                        child: _linhaComAcordes(linha, acordes, ativa),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  // acorde desenhado sobre a palavra onde ele entra, sem quebrar a linha
+  Widget _linhaComAcordes(
+      LinhaLetra linha, List<ChordSeg> acordes, bool ativa) {
+    final palavras = linha.texto.split(' ');
+    final duracao = max(0.1, linha.fim - linha.inicio);
+    final porPalavra = <int, String>{};
+    for (final seg in acordes) {
+      final frac = ((seg.start - linha.inicio) / duracao).clamp(0, 0.99);
+      final idx = (frac * palavras.length).floor();
+      porPalavra[idx] =
+          porPalavra.containsKey(idx)
+              ? '${porPalavra[idx]} ${transposed(seg)}'
+              : transposed(seg);
+    }
+    return Wrap(
+      crossAxisAlignment: WrapCrossAlignment.end,
+      children: [
+        for (var i = 0; i < palavras.length; i++)
+          Padding(
+            padding: const EdgeInsets.only(right: 9),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
               children: [
-                if (acordes.isNotEmpty)
-                  Text(acordes.join('   '),
-                      style: TextStyle(
-                          fontSize: 17,
-                          fontWeight: FontWeight.bold,
-                          color: ativa ? destaque : Colors.grey.shade500)),
-                Text(linha.texto,
-                    style: TextStyle(
-                        fontSize: 27,
-                        fontWeight: FontWeight.w600,
-                        color: ativa ? Colors.white : Colors.grey.shade500)),
+                Text(
+                  porPalavra[i] ?? ' ',
+                  style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                      color: ativa ? destaque : Colors.grey.shade500),
+                ),
+                Text(
+                  palavras[i],
+                  style: TextStyle(
+                      fontSize: 26,
+                      fontWeight: FontWeight.w600,
+                      color: ativa ? Colors.white : Colors.grey.shade500),
+                ),
               ],
             ),
           ),
-        );
-      },
+      ],
     );
+  }
+
+  String _cifraTexto() {
+    final b = StringBuffer('${projeto!.nome}\n\n');
+    for (final linha in letra) {
+      final acordes = analysis!.segments
+          .where((s) => s.start >= linha.inicio - 0.5 && s.start < linha.fim)
+          .map(transposed)
+          .join(' ');
+      if (acordes.isNotEmpty) b.writeln(acordes);
+      b.writeln(linha.texto);
+    }
+    return b.toString();
   }
 
   Widget _compassosTab() {
@@ -1240,9 +1438,49 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  String? _formaGerada(String acorde) {
+    // pestana forma de Mi (raiz na 6a corda) e forma de La (5a corda)
+    final m = RegExp(r'^([A-G]#?)(m7|maj7|m|7|sus4|dim)?\$')
+        .firstMatch(acorde);
+    if (m == null) return null;
+    final raiz = noteNames.indexOf(m.group(1)!);
+    if (raiz < 0) return null;
+    final tipo = m.group(2) ?? '';
+    // deslocamento a partir de Mi (4) e de La (9)
+    final casaE = (raiz - 4 + 12) % 12;
+    final casaA = (raiz - 9 + 12) % 12;
+    String formaE(int c) => switch (tipo) {
+          'm' => '$c${c + 2}${c + 2}$c$c$c',
+          '7' => '$c${c + 2}$c${c + 1}$c$c',
+          'm7' => '$c${c + 2}$c$c$c$c',
+          'maj7' => '$c${c + 2}${c + 1}${c + 1}$c$c',
+          'sus4' => '$c${c + 2}${c + 2}${c + 2}$c$c',
+          'dim' => 'x${c + 1}${c + 2}$c${c + 1}x',
+          _ => '$c${c + 2}${c + 2}${c + 1}$c$c',
+        };
+    String formaA(int c) => switch (tipo) {
+          'm' => 'x$c${c + 2}${c + 2}${c + 1}$c',
+          '7' => 'x$c${c + 2}$c${c + 2}$c',
+          'm7' => 'x$c${c + 2}$c${c + 1}$c',
+          'maj7' => 'x$c${c + 2}${c + 1}${c + 2}$c',
+          'sus4' => 'x$c${c + 2}${c + 2}${c + 3}$c',
+          'dim' => 'x${c + 1}${c + 2}$c${c + 1}x',
+          _ => 'x$c${c + 2}${c + 2}${c + 2}$c',
+        };
+    // casas acima de 9 viram letras no painter (a=10, b=11, c=12...)
+    String codificar(String f) => f
+        .split('')
+        .map((ch) => ch)
+        .join();
+    final escolhida = casaE <= casaA ? formaE(casaE) : formaA(casaA);
+    // painter so entende 1 digito por corda: casa > 9 nao serve
+    if (escolhida.length != 6) return codificar(escolhida);
+    return escolhida;
+  }
+
   Widget _diagrama(String acorde, bool ativo) {
     final base = acorde.split('/').first;
-    final shape = _shapes[base];
+    final shape = _shapes[base] ?? _formaGerada(base);
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -1593,19 +1831,42 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  int _ultimoClique = -1;
+
   Future<void> _ligarMetro() async {
     metroTimer?.cancel();
     if (!metroOn) return;
-    // clique gerado na hora, com volume e pan escolhidos
     final docs = await getApplicationDocumentsDirectory();
     final caminho = '${docs.path}/clique.wav';
     await File(caminho).writeAsBytes(_cliqueWav());
     await clickPlayer.setFilePath(caminho);
-    final intervalo =
-        Duration(milliseconds: (60000 / metroBpm / subdiv).round());
-    metroTimer = Timer.periodic(intervalo, (_) async {
-      await clickPlayer.seek(Duration.zero);
-      clickPlayer.play();
+    _ultimoClique = -1;
+    // relogio curto: clica quando a posicao cruza uma batida da musica
+    metroTimer = Timer.periodic(const Duration(milliseconds: 30), (_) {
+      if (!playing) return;
+      final a = analysis;
+      if (a == null || a.beats.isEmpty) return;
+      final fator = metroBpm / bpmOriginal;
+      final t = position.inMilliseconds / 1000;
+      // batidas reescaladas pelo BPM escolhido
+      for (var i = 0; i < a.beats.length; i++) {
+        final batida = a.beats[i] / fator;
+        final passo = i + 1 < a.beats.length
+            ? (a.beats[i + 1] - a.beats[i]) / fator
+            : 60 / metroBpm;
+        final subdivisoes = subdiv == 2 ? 2 : 1;
+        for (var sub = 0; sub < subdivisoes; sub++) {
+          final quando = batida + passo * sub / subdivisoes;
+          final id = i * 2 + sub;
+          if (t >= quando && t < quando + 0.09 && _ultimoClique != id) {
+            if (subdiv == 0.5 && i % 2 == 1) continue;
+            _ultimoClique = id;
+            clickPlayer.seek(Duration.zero);
+            clickPlayer.play();
+          }
+        }
+        if (batida > t + 0.2) break;
+      }
     });
   }
 
@@ -1655,19 +1916,20 @@ class _FretPainter extends CustomPainter {
     final linha = Paint()
       ..color = cor
       ..strokeWidth = 1.6;
-    final w = size.width;
-    final h = size.height;
+    final w = size.width - 28;
+    final h = size.height - 18;
+    const margemX = 14.0;
     final topo = h * 0.14;
     final passoX = w / 5;
     final passoY = (h - topo) / 5;
     // casas e cordas
     for (var i = 0; i < 6; i++) {
       canvas.drawLine(
-          Offset(i * passoX, topo), Offset(i * passoX, h), linha);
+          Offset(margemX + i * passoX, topo), Offset(margemX + i * passoX, h), linha);
     }
     for (var i = 0; i < 6; i++) {
-      canvas.drawLine(Offset(0, topo + i * passoY),
-          Offset(w, topo + i * passoY), linha);
+      canvas.drawLine(Offset(margemX, topo + i * passoY),
+          Offset(margemX + w, topo + i * passoY), linha);
     }
     final texto = TextPainter(textDirection: TextDirection.ltr);
     const cordas = ['E', 'A', 'D', 'G', 'B', 'e'];
@@ -1679,11 +1941,11 @@ class _FretPainter extends CustomPainter {
             style: TextStyle(color: cor, fontSize: 15));
         texto.layout();
         texto.paint(
-            canvas, Offset(i * passoX - texto.width / 2, topo - 22));
+            canvas, Offset(margemX + i * passoX - texto.width / 2, topo - 22));
       } else {
         final casa = int.parse(ch);
         final centro =
-            Offset(i * passoX, topo + (casa - 0.5) * passoY);
+            Offset(margemX + i * passoX, topo + (casa - 0.5) * passoY);
         canvas.drawCircle(
             centro, 11, Paint()..color = cor);
       }
@@ -1691,7 +1953,7 @@ class _FretPainter extends CustomPainter {
           text: cordas[i],
           style: TextStyle(color: cor, fontSize: 11));
       texto.layout();
-      texto.paint(canvas, Offset(i * passoX - texto.width / 2, h + 2));
+      texto.paint(canvas, Offset(margemX + i * passoX - texto.width / 2, h + 2));
     }
   }
 
