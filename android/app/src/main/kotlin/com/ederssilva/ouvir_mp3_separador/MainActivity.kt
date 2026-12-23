@@ -13,6 +13,9 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.concurrent.thread
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import com.yausername.ffmpeg.FFmpeg
 
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -43,6 +46,35 @@ class MainActivity : FlutterActivity() {
                 } else if (call.method == "bgStop") {
                     stopService(Intent(this, SeparacaoService::class.java))
                     result.success(true)
+                } else if (call.method == "youtube") {
+                    val url = call.argument<String>("url")!!
+                    val pasta = call.argument<String>("pasta")!!
+                    thread {
+                        try {
+                            YoutubeDL.getInstance().init(applicationContext)
+                            FFmpeg.getInstance().init(applicationContext)
+                            try {
+                                YoutubeDL.getInstance().updateYoutubeDL(
+                                    applicationContext,
+                                    YoutubeDL.UpdateChannel.STABLE)
+                            } catch (e: Exception) { }
+                            val info = YoutubeDL.getInstance().getInfo(url)
+                            val req = YoutubeDLRequest(url)
+                            req.addOption("-x")
+                            req.addOption("--audio-format", "mp3")
+                            req.addOption("--audio-quality", "192K")
+                            req.addOption("--no-playlist")
+                            req.addOption("-o", "$pasta/musica.%(ext)s")
+                            YoutubeDL.getInstance().execute(req)
+                            runOnUiThread {
+                                result.success(info.title ?: "Do YouTube")
+                            }
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                result.error("youtube", e.message, null)
+                            }
+                        }
+                    }
                 } else {
                     result.notImplemented()
                 }

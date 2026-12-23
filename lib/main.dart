@@ -14,12 +14,11 @@ import 'package:just_audio/just_audio.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'analise.dart';
 
-const appVersion = 'v0.11';
+const appVersion = 'v0.12';
 const nuvemUrl =
     'https://ederssilva-apps--ouvir-mp3-separador-api.us-east.modal.run';
 const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
@@ -468,35 +467,19 @@ class _HomePageState extends State<HomePage> {
     await dir.create(recursive: true);
     var titulo = 'Do YouTube';
     try {
-      final yt = YoutubeExplode();
-      final video = await yt.videos.get(url);
-      titulo = video.title;
-      final manifest = await yt.videos.streamsClient.getManifest(video.id);
-      final audio = manifest.audioOnly.withHighestBitrate();
-      final stream = yt.videos.streamsClient.get(audio);
-      arquivoMusica = 'musica.m4a';
-      final sink = File('${dir.path}/musica.m4a').openWrite();
-      var baixado = 0;
-      final total = audio.size.totalBytes;
-      await for (final pedaco in stream) {
-        sink.add(pedaco);
-        baixado += pedaco.length;
-        if (mounted) {
-          setState(() {
-            separando = true;
-            progresso = total == 0 ? 0 : baixado / total;
-            etapa =
-                'Baixando do YouTube… ${(progresso * 100).round()}%';
-          });
-        }
-      }
-      await sink.close();
-      yt.close();
+      setState(() {
+        separando = true;
+        etapa = 'Baixando do YouTube…';
+      });
+      const canal = MethodChannel('separador/audio');
+      titulo = await canal.invokeMethod<String>(
+              'youtube', {'url': url, 'pasta': dir.path}) ??
+          titulo;
+      arquivoMusica = 'musica.mp3';
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text(
-                'Não consegui baixar esse link. Confira se o vídeo é público.')));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text('Não consegui baixar esse link: $e')));
       }
       setState(() => separando = false);
       return;
