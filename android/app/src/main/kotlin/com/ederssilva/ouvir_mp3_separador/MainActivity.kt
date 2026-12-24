@@ -87,11 +87,26 @@ class MainActivity : FlutterActivity() {
                     thread {
                         try {
                             FFmpeg.getInstance().init(applicationContext)
+                            // a lib so expoe init; o binario extraido fica na
+                            // pasta do youtubedl-android — procura e roda direto
+                            val base = File(applicationContext.noBackupFilesDir,
+                                "youtubedl-android")
+                            val bin = base.walkTopDown().firstOrNull {
+                                it.isFile && (it.name == "ffmpeg" ||
+                                    it.name == "libffmpeg.so")
+                            } ?: throw Exception("ffmpeg nao encontrado")
+                            bin.setExecutable(true)
                             // copia leve so pro envio: 192k estereo 44.1k
-                            val rc = FFmpeg.getInstance().execute(
-                                arrayOf("-y", "-i", entrada, "-vn",
-                                    "-ac", "2", "-ar", "44100",
-                                    "-b:a", "192k", saida))
+                            val pb = ProcessBuilder(bin.absolutePath,
+                                "-y", "-i", entrada, "-vn",
+                                "-ac", "2", "-ar", "44100",
+                                "-b:a", "192k", saida)
+                            pb.environment()["LD_LIBRARY_PATH"] =
+                                bin.parentFile?.absolutePath ?: ""
+                            pb.redirectErrorStream(true)
+                            val proc = pb.start()
+                            proc.inputStream.readBytes()
+                            val rc = proc.waitFor()
                             if (rc != 0 || !File(saida).exists()) {
                                 throw Exception("ffmpeg rc=$rc")
                             }
