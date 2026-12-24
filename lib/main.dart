@@ -18,7 +18,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'analise.dart';
 
-const appVersion = 'v0.16';
+const appVersion = 'v0.17';
 const nuvemUrl =
     'https://ederssilva-apps--ouvir-mp3-separador-api.us-east.modal.run';
 const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
@@ -26,12 +26,26 @@ const channel = MethodChannel('separador/audio');
 const fundo = Color(0xFF10141A);
 const superficie = Color(0xFF1C232D);
 const destaque = Color(0xFF35C4D8);
-const stemNames = ['Voz', 'Bateria', 'Baixo', 'Guitarra', 'Piano', 'Outros'];
-const stemFiles = ['voz', 'bateria', 'baixo', 'guitarra', 'piano', 'outros'];
+const stemNames = [
+  'Voz', 'Bateria', 'Baixo', 'Guitarra', 'Piano', 'Outros',
+  'Cordas (violão + viola)', 'Acompanhamento', 'Resto da banda',
+];
+const stemFiles = [
+  'voz', 'bateria', 'baixo', 'guitarra', 'piano', 'outros',
+  'cordas', 'acompanhamento', 'resto',
+];
 const stemIcons = [
   Icons.mic, Icons.album, Icons.graphic_eq,
   Icons.music_note, Icons.piano, Icons.more_horiz,
+  Icons.music_note, Icons.library_music, Icons.more_horiz,
 ];
+// O que cada escolha entrega. Violao e viola caem juntos em "cordas":
+// nenhum modelo atual separa os dois de forma confiavel.
+const modosSeparacao = <String, List<String>>{
+  'voz-violao': ['voz', 'acompanhamento'],
+  'voz-cordas': ['voz', 'cordas', 'resto'],
+  'banda': ['voz', 'bateria', 'baixo', 'guitarra', 'piano', 'outros'],
+};
 const extraNames = [
   'Pad', 'Piano (gerado)', 'Baixo (gerado)', 'Bateria (gerada)',
   '2ª voz', '3ª voz', 'Voz grave', 'Voz aguda',
@@ -103,12 +117,12 @@ class _HomePageState extends State<HomePage> {
   Projeto? projeto;
   Analysis? analysis;
   var letra = <LinhaLetra>[];
-  final players = List.generate(6, (_) => AudioPlayer());
+  final players = List.generate(stemFiles.length, (_) => AudioPlayer());
   final originalPlayer = AudioPlayer();
-  final volumes = List.filled(6, 0.8);
-  final muted = List.filled(6, false);
-  final solo = List.filled(6, false);
-  final stemPronta = List.filled(6, false);
+  final volumes = List.filled(stemFiles.length, 0.8);
+  final muted = List.filled(stemFiles.length, false);
+  final solo = List.filled(stemFiles.length, false);
+  final stemPronta = List.filled(stemFiles.length, false);
   final extraPlayers = List.generate(8, (_) => AudioPlayer());
   final extraPronta = List.filled(8, false);
   final extraVolumes = List.filled(8, 0.0);
@@ -139,6 +153,7 @@ class _HomePageState extends State<HomePage> {
   final clickPlayer = AudioPlayer();
 
   String arquivoMusica = 'musica.mp3';
+  String modoSeparacao = 'voz-cordas';
   bool get temTrilhas => stemPronta.any((p) => p);
   double get bpmOriginal => analysis?.bpm ?? metroBpm;
 
@@ -227,6 +242,7 @@ class _HomePageState extends State<HomePage> {
       'posicao': position.inMilliseconds,
       'arquivo': arquivoMusica,
       'cifraSimples': cifraSimples,
+      'modoSeparacao': modoSeparacao,
       'volumes': volumes,
       'letra': [
         for (final l in letra)
@@ -619,7 +635,7 @@ class _HomePageState extends State<HomePage> {
       loopA = loopB = null;
       tab = 0;
       position = Duration.zero;
-      for (var i = 0; i < 6; i++) {
+      for (var i = 0; i < stemFiles.length; i++) {
         stemPronta[i] = false;
         muted[i] = false;
         solo[i] = false;
@@ -641,10 +657,11 @@ class _HomePageState extends State<HomePage> {
             as Map<String, dynamic>;
         transpose = meta['transpose'] as int? ?? 0;
         cifraSimples = meta['cifraSimples'] as bool? ?? false;
+        modoSeparacao = meta['modoSeparacao'] as String? ?? 'voz-cordas';
         position = Duration(milliseconds: meta['posicao'] as int? ?? 0);
         final vols = (meta['volumes'] as List?)?.cast<num>();
         if (vols != null) {
-          for (var i = 0; i < min(6, vols.length); i++) {
+          for (var i = 0; i < min(stemFiles.length, vols.length); i++) {
             volumes[i] = vols[i].toDouble();
           }
         }
@@ -679,7 +696,7 @@ class _HomePageState extends State<HomePage> {
         }
       } catch (_) {}
     }
-    for (var i = 0; i < 6; i++) {
+    for (var i = 0; i < stemFiles.length; i++) {
       final f = File('${p.dir.path}/${stemFiles[i]}.mp3');
       if (await f.exists()) {
         await players[i].setFilePath(f.path);
@@ -700,7 +717,7 @@ class _HomePageState extends State<HomePage> {
     if (analysis == null) await analisar();
     if (novo) {
       await salvarMeta();
-      separarNuvem();
+      escolherESeparar();
     }
   }
 
@@ -762,23 +779,109 @@ class _HomePageState extends State<HomePage> {
     return bytes.toBytes();
   }
 
+  Future<void> escolherESeparar() async {
+    if (projeto == null || separando) return;
+    final escolha = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: superficie,
+      builder: (_) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('O que tem nessa música?',
+                  style: TextStyle(
+                      fontSize: 19, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 6),
+              Text(
+                  'Menos trilhas = separa e baixa bem mais rápido. '
+                  'Violão e viola vêm juntos na trilha de cordas: '
+                  'a tecnologia atual não separa os dois.',
+                  style: TextStyle(color: Colors.grey.shade400)),
+              const SizedBox(height: 14),
+              _opcaoModo('voz-violao', 'Voz e violão',
+                  '2 trilhas · o mais rápido', Icons.bolt),
+              _opcaoModo('voz-cordas', 'Voz, violão e viola',
+                  'Voz + cordas juntas + resto · rápido',
+                  Icons.music_note),
+              _opcaoModo('banda', 'Banda completa',
+                  '6 trilhas: voz, bateria, baixo, guitarra, piano e outros · mais lento',
+                  Icons.library_music),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (escolha == null) return;
+    setState(() => modoSeparacao = escolha);
+    await salvarMeta();
+    separarNuvem();
+  }
+
+  Widget _opcaoModo(String modo, String titulo, String desc, IconData icone) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Material(
+        color: fundo,
+        borderRadius: BorderRadius.circular(14),
+        child: ListTile(
+          leading: Icon(icone, color: destaque),
+          title: Text(titulo,
+              style: const TextStyle(fontWeight: FontWeight.bold)),
+          subtitle: Text(desc),
+          trailing: modoSeparacao == modo
+              ? const Icon(Icons.check_circle, color: destaque)
+              : null,
+          onTap: () => Navigator.pop(context, modo),
+        ),
+      ),
+    );
+  }
+
   Future<void> separarNuvem() async {
     final p = projeto;
     if (p == null || separando) return;
+    final esperadas = modosSeparacao[modoSeparacao] ?? modosSeparacao['banda']!;
     setState(() {
       separando = true;
-      etapa = 'Enviando a música pra nuvem…';
+      progresso = 0;
+      etapa = 'Preparando o envio…';
     });
     await WakelockPlus.enable();
     await channel.invokeMethod('bgStart', {'nome': p.nome, 'motor': 'nuvem'});
     final relogio = Stopwatch()..start();
+    var trilhasProntas = false;
     try {
-      final dados = await File('${p.dir.path}/$arquivoMusica').readAsBytes();
+      // Envio leve: WAV de 3 min tem ~32 MB; MP3 192k tem ~4 MB.
+      // Converter so a copia do envio acelera muito no 4G/Wi-Fi fraco.
+      var caminhoEnvio = '${p.dir.path}/$arquivoMusica';
+      var nomeEnvio = arquivoMusica;
+      final tamanhoOriginal = await File(caminhoEnvio).length();
+      if (!arquivoMusica.endsWith('.mp3') || tamanhoOriginal > 10 * 1024 * 1024) {
+        try {
+          setState(() => etapa = 'Comprimindo pra enviar rápido…');
+          await channel.invokeMethod('converterMp3', {
+            'entrada': caminhoEnvio,
+            'saida': '${p.dir.path}/envio.mp3',
+          });
+          caminhoEnvio = '${p.dir.path}/envio.mp3';
+          nomeEnvio = 'envio.mp3';
+        } catch (_) {
+          // sem conversor, envia o original mesmo
+        }
+      }
+      final dados = await File(caminhoEnvio).readAsBytes();
+      final mb = (dados.length / 1048576).toStringAsFixed(1);
       const fronteira = '----ouvirmp3fronteira';
       final corpo = BytesBuilder()
         ..add(('--$fronteira\r\n'
+                'Content-Disposition: form-data; name="modo"\r\n\r\n'
+                '$modoSeparacao\r\n'
+                '--$fronteira\r\n'
                 'Content-Disposition: form-data; name="arquivo"; '
-                'filename="$arquivoMusica"\r\n'
+                'filename="$nomeEnvio"\r\n'
                 'Content-Type: audio/mpeg\r\n\r\n')
             .codeUnits)
         ..add(dados)
@@ -791,17 +894,15 @@ class _HomePageState extends State<HomePage> {
           'content-type', 'multipart/form-data; boundary=$fronteira');
       final total = corpo.length;
       req.contentLength = total;
-      var enviados = 0;
       final bytesCorpo = corpo.toBytes();
-      const pedaco = 65536;
+      const pedaco = 262144;
       for (var i = 0; i < bytesCorpo.length; i += pedaco) {
         final fim = min(i + pedaco, bytesCorpo.length);
         req.add(bytesCorpo.sublist(i, fim));
-        enviados = fim;
-        final pct = enviados / total;
+        final pct = fim / total;
         setState(() {
-          progresso = pct * 0.25;
-          etapa = 'Enviando a música… ${(pct * 100).round()}%';
+          progresso = pct * 0.2;
+          etapa = 'Enviando a música ($mb MB)… ${(pct * 100).round()}%';
         });
       }
       final resp = await req.close();
@@ -815,51 +916,78 @@ class _HomePageState extends State<HomePage> {
           (jsonDecode(utf8.decode(respBytes.toBytes())) as Map)['id'];
       final baixadas = <String>{};
       while (true) {
-        await Future.delayed(const Duration(seconds: 4));
+        await Future.delayed(const Duration(seconds: 2));
         final statusBytes = await nuvemGet('/trabalho/$jobId');
         final status =
             jsonDecode(utf8.decode(statusBytes as List<int>)) as Map;
         final fase = status['fase'] as String;
         final prontos = (status['prontos'] as List).cast<String>();
-        // baixa cada trilha assim que fica pronta: ja da pra ouvir
-        for (final nome in prontos) {
-          if (baixadas.contains(nome)) continue;
-          if (nome == 'letra') {
-            final lb = await nuvemGet('/arquivo/$jobId/letra.json');
-            final lista = jsonDecode(utf8.decode(lb as List<int>)) as List;
-            setState(() {
-              letra = [
-                for (final l in lista)
-                  LinhaLetra((l['inicio'] as num).toDouble(),
-                      (l['fim'] as num).toDouble(), l['texto'] as String)
-              ];
-            });
-          } else {
-            final tb = await nuvemGet('/arquivo/$jobId/$nome.mp3');
-            final caminho = '${p.dir.path}/$nome.mp3';
-            await File(caminho).writeAsBytes(tb as List<int>);
-            final i = stemFiles.indexOf(nome);
-            await players[i].setFilePath(caminho);
-            await players[i].seek(position);
-            if (playing) players[i].play();
-            setState(() => stemPronta[i] = true);
-            applyVolumes();
-            applyAudio();
-          }
-          baixadas.add(nome);
+        // baixa as trilhas novas em paralelo, assim que ficam prontas
+        final novas = prontos.where((n) => !baixadas.contains(n)).toList();
+        await Future.wait([
+          for (final nome in novas)
+            () async {
+              if (nome == 'letra') {
+                final lb = await nuvemGet('/arquivo/$jobId/letra.json');
+                final lista =
+                    jsonDecode(utf8.decode(lb as List<int>)) as List;
+                if (mounted) {
+                  setState(() {
+                    letra = [
+                      for (final l in lista)
+                        LinhaLetra((l['inicio'] as num).toDouble(),
+                            (l['fim'] as num).toDouble(),
+                            l['texto'] as String)
+                    ];
+                  });
+                }
+              } else if (stemFiles.contains(nome)) {
+                final tb = await nuvemGet('/arquivo/$jobId/$nome.mp3');
+                final caminho = '${p.dir.path}/$nome.mp3';
+                await File(caminho).writeAsBytes(tb as List<int>);
+                final i = stemFiles.indexOf(nome);
+                await players[i].setFilePath(caminho);
+                await players[i].seek(position);
+                if (playing) players[i].play();
+                if (mounted) setState(() => stemPronta[i] = true);
+              }
+              baixadas.add(nome);
+            }(),
+        ]);
+        if (novas.isNotEmpty) {
+          applyVolumes();
+          applyAudio();
         }
         final seg = relogio.elapsed.inSeconds;
-        setState(() {
-          progresso = 0.25 + 0.75 * (baixadas.length / 7);
-          etapa = switch (fase) {
-            'na fila' => 'Na fila da nuvem… ${seg}s',
-            'separando' =>
-              'Separando na nuvem… ${seg}s · ${baixadas.length} de 6 trilhas',
-            'letra' => 'Reconhecendo a letra… ${seg}s',
-            'pronto' => '',
-            _ => etapa,
-          };
-        });
+        final trilhasBaixadas =
+            esperadas.where(baixadas.contains).length;
+        if (!trilhasProntas && trilhasBaixadas >= esperadas.length) {
+          // Nao espera a letra pra liberar: ela chega em segundo plano.
+          trilhasProntas = true;
+          p.separado = true;
+          await salvarMeta();
+          if (mounted) {
+            setState(() {
+              separando = false;
+              progresso = 1;
+              etapa = 'Trilhas prontas em ${seg}s. Aperte o play! '
+                  'A letra chega em seguida.';
+            });
+          }
+        } else if (!trilhasProntas && mounted) {
+          setState(() {
+            progresso = 0.2 + 0.8 * (trilhasBaixadas / esperadas.length);
+            etapa = switch (fase) {
+              'na fila' =>
+                'Ligando a nuvem… ${seg}s (a primeira do dia demora mais)',
+              'separando' =>
+                'Separando na nuvem… ${seg}s · $trilhasBaixadas de ${esperadas.length} trilhas',
+              'letra' => 'Trilhas prontas! Reconhecendo a letra… ${seg}s',
+              'pronto' => '',
+              _ => etapa,
+            };
+          });
+        }
         if (fase == 'pronto') break;
         if (fase == 'erro') {
           throw Exception(status['erro'] ?? 'erro na nuvem');
@@ -870,15 +998,21 @@ class _HomePageState extends State<HomePage> {
       }
       p.separado = true;
       await salvarMeta();
-      setState(() { progresso = 1; etapa =
-          'Pronto em ${relogio.elapsed.inSeconds}s. Aperte o play!'; });
+      if (mounted) {
+        setState(() {
+          progresso = 1;
+          etapa = 'Pronto em ${relogio.elapsed.inSeconds}s. Aperte o play!';
+        });
+      }
     } catch (e) {
-      setState(() => etapa =
-          'Não consegui separar agora. Confira a internet e tente de novo.');
+      if (mounted && !trilhasProntas) {
+        setState(() => etapa =
+            'Não consegui separar agora. Confira a internet e tente de novo.');
+      }
     } finally {
       await WakelockPlus.disable();
       await channel.invokeMethod('bgStop');
-      setState(() => separando = false);
+      if (mounted) setState(() => separando = false);
     }
   }
 
@@ -1017,7 +1151,7 @@ class _HomePageState extends State<HomePage> {
     try {
       // harmonia = guitarra + piano + outros (sem voz, bateria e baixo)
       final partes = <List<int>>[];
-      for (final nome in ['guitarra', 'piano', 'outros']) {
+      for (final nome in ['cordas', 'acompanhamento', 'guitarra', 'piano', 'outros']) {
         final f = File('${p.dir.path}/$nome.mp3');
         if (await f.exists()) partes.add(await f.readAsBytes());
       }
@@ -1087,13 +1221,16 @@ class _HomePageState extends State<HomePage> {
 
   void applyVolumes() {
     final anySolo = solo.any((s) => s);
-    for (var i = 0; i < 6; i++) {
+    for (var i = 0; i < stemFiles.length; i++) {
       final audible =
           stemPronta[i] && !muted[i] && (!anySolo || solo[i]);
       players[i].setVolume(audible ? volumes[i] : 0);
     }
-    // original toca ate as 6 trilhas chegarem
-    originalPlayer.setVolume(stemPronta.every((p) => p) ? 0 : 1);
+    // original toca ate chegarem todas as trilhas do modo escolhido
+    final esperadas = modosSeparacao[modoSeparacao] ?? stemFiles;
+    final completas = esperadas.every(
+        (nome) => stemPronta[stemFiles.indexOf(nome)]);
+    originalPlayer.setVolume(completas ? 0 : 1);
     for (var i = 0; i < 8; i++) {
       extraPlayers[i]
           .setVolume(extraPronta[i] && !extraMuted[i] ? extraVolumes[i] : 0);
@@ -1439,7 +1576,7 @@ class _HomePageState extends State<HomePage> {
                     ),
                     if (!separando && !temTrilhas)
                       TextButton(
-                        onPressed: separarNuvem,
+                        onPressed: escolherESeparar,
                         child: const Text('Tentar de novo'),
                       ),
                   ],
@@ -1512,14 +1649,14 @@ class _HomePageState extends State<HomePage> {
             _presetBtn('Karaokê', () {
               setState(() {
                 muted[0] = true;
-                solo.fillRange(0, 6, false);
+                solo.fillRange(0, stemFiles.length, false);
               });
               applyVolumes();
             }),
             const SizedBox(width: 8),
             _presetBtn('Só a voz', () {
               setState(() {
-                solo.fillRange(0, 6, false);
+                solo.fillRange(0, stemFiles.length, false);
                 solo[0] = true;
                 muted[0] = false;
               });
@@ -1528,15 +1665,16 @@ class _HomePageState extends State<HomePage> {
             const SizedBox(width: 8),
             _presetBtn('Tudo', () {
               setState(() {
-                muted.fillRange(0, 6, false);
-                solo.fillRange(0, 6, false);
+                muted.fillRange(0, stemFiles.length, false);
+                solo.fillRange(0, stemFiles.length, false);
               });
               applyVolumes();
             }),
           ],
         ),
         const SizedBox(height: 10),
-        for (var i = 0; i < 6; i++) _linhaTrilha(i),
+        for (var i = 0; i < stemFiles.length; i++)
+          if (stemPronta[i] || !temTrilhas && i < 6) _linhaTrilha(i),
         if (extraPronta.any((p) => p)) ...[
           const SizedBox(height: 14),
           const Text('Adicionados',
@@ -1570,7 +1708,7 @@ class _HomePageState extends State<HomePage> {
           Padding(
             padding: const EdgeInsets.only(top: 18),
             child: FilledButton.icon(
-              onPressed: separarNuvem,
+              onPressed: escolherESeparar,
               icon: const Icon(Icons.cloud_upload),
               label: const Text('Separar instrumentos na nuvem'),
             ),
@@ -2491,17 +2629,17 @@ class _FretPainter extends CustomPainter {
     final passoX = w / 5;
     final passoY = (h - topo) / 5;
     // casas e cordas
-    for (var i = 0; i < 6; i++) {
+    for (var i = 0; i < stemFiles.length; i++) {
       canvas.drawLine(
           Offset(margemX + i * passoX, topo), Offset(margemX + i * passoX, h), linha);
     }
-    for (var i = 0; i < 6; i++) {
+    for (var i = 0; i < stemFiles.length; i++) {
       canvas.drawLine(Offset(margemX, topo + i * passoY),
           Offset(margemX + w, topo + i * passoY), linha);
     }
     final texto = TextPainter(textDirection: TextDirection.ltr);
     const cordas = ['E', 'A', 'D', 'G', 'B', 'e'];
-    for (var i = 0; i < 6; i++) {
+    for (var i = 0; i < stemFiles.length; i++) {
       final ch = i < shape.length ? shape[i] : 'x';
       if (ch == 'x' || ch == '0') {
         texto.text = TextSpan(

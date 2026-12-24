@@ -81,6 +81,27 @@ class MainActivity : FlutterActivity() {
                             }
                         }
                     }
+                } else if (call.method == "converterMp3") {
+                    val entrada = call.argument<String>("entrada")!!
+                    val saida = call.argument<String>("saida")!!
+                    thread {
+                        try {
+                            FFmpeg.getInstance().init(applicationContext)
+                            // copia leve so pro envio: 192k estereo 44.1k
+                            val rc = FFmpeg.getInstance().execute(
+                                arrayOf("-y", "-i", entrada, "-vn",
+                                    "-ac", "2", "-ar", "44100",
+                                    "-b:a", "192k", saida))
+                            if (rc != 0 || !File(saida).exists()) {
+                                throw Exception("ffmpeg rc=$rc")
+                            }
+                            runOnUiThread { result.success(true) }
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                result.error("converterMp3", e.message, null)
+                            }
+                        }
+                    }
                 } else if (call.method == "converterWav") {
                     val entrada = call.argument<String>("entrada")!!
                     val saida = call.argument<String>("saida")!!
