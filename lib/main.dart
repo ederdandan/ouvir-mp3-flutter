@@ -19,7 +19,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'analise.dart';
 import 'logica.dart';
 
-const appVersion = 'v0.18';
+const appVersion = 'v0.19';
 const nuvemUrl =
     'https://ederssilva-apps--ouvir-mp3-separador-api.us-east.modal.run';
 const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
@@ -135,6 +135,27 @@ class _HomePageState extends State<HomePage> {
   bool cifraSimples = false;
   var conferencia = <int, Map<String, dynamic>>{};
   bool conferindo = false;
+  // motor que gerou a cifra exibida: 'btc' (nuvem) ou 'local'
+  // (aparelho, reserva). segmentosLocais guarda a cifra do aparelho
+  // pra dupla conferência mesmo depois que a do BTC entra.
+  String motorCifra = 'local';
+  var segmentosLocais = <ChordSeg>[];
+  bool refazendoCifra = false;
+
+  // scroll sincronizado das abas Cifra e Compassos: controller e
+  // chaves estáveis por item; arrastar pausa o automático da aba e
+  // aparece o botão "Voltar ao atual".
+  final cifraScroll = ScrollController();
+  final compassosScroll = ScrollController();
+  final _chavesCifraLetra = <int, GlobalKey>{};
+  final _chavesCifraAcordes = <int, GlobalKey>{};
+  final _chavesCompassos = <int, GlobalKey>{};
+  bool autoScrollCifra = true;
+  bool autoScrollCompassos = true;
+  bool _arrastandoCifra = false;
+  bool _arrastandoCompassos = false;
+  int _ultimoAlvoCifra = -9999;
+  int _ultimoAlvoCompasso = -9999;
   int tab = 0;
   int transpose = 0;
   double studySpeed = 1;
@@ -176,6 +197,7 @@ class _HomePageState extends State<HomePage> {
       if (loopA != null && loopB != null && position >= loopB!) {
         seekAll(loopA!);
       }
+      _checarAutoScroll();
       if (playing && position.inSeconds % 5 == 0 &&
           position.inSeconds != _ultimoSalvo) {
         _ultimoSalvo = position.inSeconds;
@@ -188,6 +210,8 @@ class _HomePageState extends State<HomePage> {
   void dispose() {
     ticker?.cancel();
     metroTimer?.cancel();
+    cifraScroll.dispose();
+    compassosScroll.dispose();
     for (final p in players) {
       p.dispose();
     }
@@ -239,6 +263,24 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  Map<String, dynamic> _segJson(ChordSeg s) => {
+        'start': s.start, 'end': s.end, 'chord': s.chord,
+        'root': s.root, 'suffix': s.suffix,
+        'confidence': s.confidence, 'bassPc': s.bassPc,
+        'bassShare': s.bassShare,
+      };
+
+  ChordSeg _segDeJson(Map s) => ChordSeg(
+        (s['start'] as num).toDouble(),
+        (s['end'] as num).toDouble(),
+        s['chord'] as String,
+        s['root'] as int,
+        s['suffix'] as String,
+        (s['confidence'] as num).toDouble(),
+        s['bassPc'] as int,
+        (s['bassShare'] as num).toDouble(),
+      );
+
   Future<void> salvarMeta() async {
     final p = projeto;
     if (p == null) return;
@@ -257,6 +299,11 @@ class _HomePageState extends State<HomePage> {
         for (final l in letra)
           {'inicio': l.inicio, 'fim': l.fim, 'texto': l.texto}
       ],
+      // dupla conferência (✓/⚠) sobrevive a fechar e reabrir;
+      // chave vira texto porque JSON não tem chave inteira
+      'conferencia': {
+        for (final e in conferencia.entries) '${e.key}': e.value,
+      },
       if (analysis != null)
         'analise': {
           'versao': 2,
@@ -265,15 +312,11 @@ class _HomePageState extends State<HomePage> {
           'keyName': analysis!.keyName,
           'keyShort': analysis!.keyShort,
           'beats': analysis!.beats,
-          'segments': [
-            for (final s in analysis!.segments)
-              {
-                'start': s.start, 'end': s.end, 'chord': s.chord,
-                'root': s.root, 'suffix': s.suffix,
-                'confidence': s.confidence, 'bassPc': s.bassPc,
-                'bassShare': s.bassShare,
-              }
-          ],
+          // qual motor gerou a cifra exibida e a cifra do aparelho
+          // guardada pra conferir (projeto antigo não tem: abre local)
+          'motor': motorCifra,
+          'segments': [for (final s in analysis!.segments) _segJson(s)],
+          'segmentosLocais': [for (final s in segmentosLocais) _segJson(s)],
         },
     };
     await File('${p.dir.path}/meta.json')
@@ -677,6 +720,19 @@ class _HomePageState extends State<HomePage> {
       projeto = p;
       analysis = null;
       letra = [];
+      motorCifra = 'local';
+      segmentosLocais = [];
+      conferencia = {};
+      refazendoCifra = false;
+      autoScrollCifra = true;
+      autoScrollCompassos = true;
+      _arrastandoCifra = false;
+      _arrastandoCompassos = false;
+      _ultimoAlvoCifra = -9999;
+      _ultimoAlvoCompasso = -9999;
+      _chavesCifraLetra.clear();
+      _chavesCifraAcordes.clear();
+      _chavesCompassos.clear();
       transpose = 0;
       studySpeed = 1;
       loopA = loopB = null;
@@ -725,28 +781,37 @@ class _HomePageState extends State<HomePage> {
             LinhaLetra((l['inicio'] as num).toDouble(),
                 (l['fim'] as num).toDouble(), l['texto'] as String)
         ];
+        // conferencia salva (chave texto -> índice); projeto antigo
+        // sem o campo abre sem ✓/⚠, sem quebrar
+        final confSalva = meta['conferencia'] as Map<String, dynamic>?;
+        if (confSalva != null) {
+          conferencia = {
+            for (final e in confSalva.entries)
+              if (int.tryParse(e.key) != null && e.value is Map)
+                int.parse(e.key):
+                    (e.value as Map).cast<String, dynamic>(),
+          };
+        }
         final a = meta['analise'] as Map<String, dynamic>?;
         if (a != null && (a['versao'] as int? ?? 1) >= 2) {
           analysis = Analysis(
             (a['duration'] as num).toDouble(),
             (a['bpm'] as num).toDouble(),
             (a['beats'] as List).cast<num>().map((e) => e.toDouble()).toList(),
-            [
-              for (final s in (a['segments'] as List))
-                ChordSeg(
-                  (s['start'] as num).toDouble(),
-                  (s['end'] as num).toDouble(),
-                  s['chord'] as String,
-                  s['root'] as int,
-                  s['suffix'] as String,
-                  (s['confidence'] as num).toDouble(),
-                  s['bassPc'] as int,
-                  (s['bassShare'] as num).toDouble(),
-                )
-            ],
+            [for (final s in (a['segments'] as List)) _segDeJson(s as Map)],
             a['keyName'] as String,
             a['keyShort'] as String,
           );
+          // projeto antigo não tem motor/segmentosLocais: a cifra
+          // dele é a do aparelho, e ela mesma serve de local
+          motorCifra = a['motor'] == 'btc' ? 'btc' : 'local';
+          segmentosLocais = [
+            for (final s in (a['segmentosLocais'] as List? ?? []))
+              _segDeJson(s as Map),
+          ];
+          if (motorCifra == 'local' && segmentosLocais.isEmpty) {
+            segmentosLocais = List.of(analysis!.segments);
+          }
           metroBpm = analysis!.bpm.roundToDouble();
         }
       } catch (_) {}
@@ -813,6 +878,9 @@ class _HomePageState extends State<HomePage> {
       final result = await compute(_analyzeEntry, mono);
       setState(() {
         analysis = result;
+        motorCifra = 'local';
+        segmentosLocais = List.of(result.segments);
+        conferencia = {};
         metroBpm = result.bpm.roundToDouble();
         etapa = '';
       });
@@ -901,6 +969,30 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  // Cópia leve pra enviar à nuvem: WAV de 3 min tem ~32 MB; AAC 192k
+  // tem ~4 MB. Converter só a cópia do envio acelera muito no
+  // 4G/Wi-Fi fraco. Sem conversor, vai o original mesmo.
+  Future<(String, String)> _prepararEnvio(Projeto p) async {
+    var caminhoEnvio = '${p.dir.path}/$arquivoMusica';
+    var nomeEnvio = arquivoMusica;
+    final tamanhoOriginal = await File(caminhoEnvio).length();
+    if (!arquivoMusica.endsWith('.mp3') ||
+        tamanhoOriginal > 10 * 1024 * 1024) {
+      try {
+        setState(() => etapa = 'Comprimindo pra enviar rápido…');
+        await channel.invokeMethod('converterM4a', {
+          'entrada': caminhoEnvio,
+          'saida': '${p.dir.path}/envio.m4a',
+        });
+        caminhoEnvio = '${p.dir.path}/envio.m4a';
+        nomeEnvio = 'envio.m4a';
+      } catch (_) {
+        // sem conversor, envia o original mesmo
+      }
+    }
+    return (caminhoEnvio, nomeEnvio);
+  }
+
   Future<void> separarNuvem() async {
     final p = projeto;
     if (p == null || separando) return;
@@ -915,24 +1007,7 @@ class _HomePageState extends State<HomePage> {
     final relogio = Stopwatch()..start();
     var trilhasProntas = false;
     try {
-      // Envio leve: WAV de 3 min tem ~32 MB; AAC 192k tem ~4 MB.
-      // Converter so a copia do envio acelera muito no 4G/Wi-Fi fraco.
-      var caminhoEnvio = '${p.dir.path}/$arquivoMusica';
-      var nomeEnvio = arquivoMusica;
-      final tamanhoOriginal = await File(caminhoEnvio).length();
-      if (!arquivoMusica.endsWith('.mp3') || tamanhoOriginal > 10 * 1024 * 1024) {
-        try {
-          setState(() => etapa = 'Comprimindo pra enviar rápido…');
-          await channel.invokeMethod('converterM4a', {
-            'entrada': caminhoEnvio,
-            'saida': '${p.dir.path}/envio.m4a',
-          });
-          caminhoEnvio = '${p.dir.path}/envio.m4a';
-          nomeEnvio = 'envio.m4a';
-        } catch (_) {
-          // sem conversor, envia o original mesmo
-        }
-      }
+      final (caminhoEnvio, nomeEnvio) = await _prepararEnvio(p);
       final dados = await File(caminhoEnvio).readAsBytes();
       final mb = (dados.length / 1048576).toStringAsFixed(1);
       const fronteira = '----ouvirmp3fronteira';
@@ -976,6 +1051,12 @@ class _HomePageState extends State<HomePage> {
       final jobId =
           (jsonDecode(utf8.decode(respBytes.toBytes())) as Map)['id'];
       final baixadas = <String>{};
+      // cifra do motor novo chega em paralelo, sem segurar trilhas,
+      // play nem letra: baixa fora do Future.wait das trilhas
+      var cifraVista = false;
+      var cifraAplicada = false;
+      String? cifraErro;
+      Future<void>? cifraPendente;
       while (true) {
         await Future.delayed(const Duration(seconds: 2));
         final statusBytes = await nuvemGet('/trabalho/$jobId');
@@ -983,8 +1064,20 @@ class _HomePageState extends State<HomePage> {
             jsonDecode(utf8.decode(statusBytes as List<int>)) as Map;
         final fase = status['fase'] as String;
         final prontos = (status['prontos'] as List).cast<String>();
+        if (status['cifra_erro'] != null) {
+          cifraErro = '${status['cifra_erro']}';
+        }
+        if (prontos.contains('cifra') && !cifraVista) {
+          cifraVista = true;
+          cifraPendente = _baixarEAplicarCifra('$jobId', p.id).then((ok) {
+            cifraAplicada = ok;
+            if (!ok) cifraErro ??= 'não consegui aplicar a cifra nova';
+          });
+        }
         // baixa as trilhas novas em paralelo, assim que ficam prontas
-        final novas = prontos.where((n) => !baixadas.contains(n)).toList();
+        final novas = prontos
+            .where((n) => n != 'cifra' && !baixadas.contains(n))
+            .toList();
         await Future.wait([
           for (final nome in novas)
             () async {
@@ -994,6 +1087,8 @@ class _HomePageState extends State<HomePage> {
                     jsonDecode(utf8.decode(lb as List<int>)) as List;
                 if (mounted) {
                   setState(() {
+                    _chavesCifraLetra.clear();
+                    _ultimoAlvoCifra = -9999;
                     letra = [
                       for (final l in lista)
                         LinhaLetra((l['inicio'] as num).toDouble(),
@@ -1057,12 +1152,26 @@ class _HomePageState extends State<HomePage> {
           throw Exception('demorou demais');
         }
       }
+      // trilhas e letra já liberaram o play; aqui só esperamos a
+      // cifra (arquivo pequeno) pra dizer honestamente qual motor
+      // gerou a cifra exibida. Se demorar, ela aplica quando chegar.
+      if (cifraPendente != null) {
+        try {
+          await cifraPendente.timeout(const Duration(seconds: 15));
+        } catch (_) {}
+      }
       p.separado = true;
       await salvarMeta();
-      if (mounted) {
+      if (mounted && projeto?.id == p.id) {
         setState(() {
           progresso = 1;
-          etapa = 'Pronto em ${relogio.elapsed.inSeconds}s. Aperte o play!';
+          etapa = cifraAplicada
+              ? 'Pronto em ${relogio.elapsed.inSeconds}s, com a cifra '
+                  'do motor novo. Aperte o play!'
+              : 'Pronto em ${relogio.elapsed.inSeconds}s. Aperte o play! '
+                  'A cifra ficou a do aparelho (o motor novo não '
+                  'conseguiu desta vez) — dá pra tocar em Refazer '
+                  'cifra na aba Cifra.';
         });
       }
     } catch (e) {
@@ -1205,10 +1314,167 @@ class _HomePageState extends State<HomePage> {
   }
 
 
+  // ---------- cifra do motor novo (BTC na nuvem) ----------
+
+  // Aplica o cifra.json baixado: encaixa nas batidas do aparelho,
+  // guarda a cifra local pra dupla conferência e já confere
+  // (✓/⚠) na hora, sem outra ida à nuvem. Devolve false sem mexer
+  // em nada se não houver análise ou acorde reconhecível.
+  bool _aplicarCifraBtc(Map<String, dynamic> json, String projetoId) {
+    final a = analysis;
+    if (a == null || projeto?.id != projetoId) return false;
+    final novos =
+        segmentosBtcDeJson(json, duracao: a.duration, beats: a.beats);
+    if (novos.isEmpty) return false;
+    setState(() {
+      if (motorCifra == 'local') {
+        // primeira cifra do motor novo: a exibida até aqui é a do
+        // aparelho e fica guardada pra conferir
+        segmentosLocais = List.of(a.segments);
+      }
+      analysis =
+          Analysis(a.duration, a.bpm, a.beats, novos, a.keyName, a.keyShort);
+      motorCifra = 'btc';
+      conferencia = conferirSegmentos(novos, segmentosLocais);
+      _chavesCifraAcordes.clear();
+      _ultimoAlvoCifra = -9999;
+    });
+    salvarMeta();
+    return true;
+  }
+
+  Future<bool> _baixarEAplicarCifra(String jobId, String projetoId) async {
+    try {
+      final cb = await nuvemGet('/arquivo/$jobId/cifra.json');
+      final json =
+          jsonDecode(utf8.decode(cb as List<int>)) as Map<String, dynamic>;
+      return _aplicarCifraBtc(json, projetoId);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Só a cifra, sem reseparar: pra projeto antigo já separado (ou
+  // quando o motor novo falhou na separação). Envia a mesma cópia
+  // leve da separação e faz polling até a cifra ficar pronta.
+  Future<void> refazerCifra() async {
+    final p = projeto;
+    if (p == null || analysis == null || refazendoCifra || separando) {
+      return;
+    }
+    setState(() {
+      refazendoCifra = true;
+      etapa = 'Refazendo a cifra no motor novo…';
+    });
+    await WakelockPlus.enable();
+    final relogio = Stopwatch()..start();
+    try {
+      final (caminhoEnvio, nomeEnvio) = await _prepararEnvio(p);
+      final dados = await File(caminhoEnvio).readAsBytes();
+      final mb = (dados.length / 1048576).toStringAsFixed(1);
+      const fronteira = '----ouvirmp3cifra';
+      final corpo = BytesBuilder()
+        ..add(('--$fronteira\r\n'
+                'Content-Disposition: form-data; name="arquivo"; '
+                'filename="$nomeEnvio"\r\n'
+                'Content-Type: audio/mpeg\r\n\r\n')
+            .codeUnits)
+        ..add(dados)
+        ..add('\r\n--$fronteira--\r\n'.codeUnits);
+      final cliente = HttpClient();
+      final req = await cliente
+          .postUrl(Uri.parse('$nuvemUrl/cifra'))
+          .timeout(const Duration(seconds: 30));
+      req.headers.set('x-senha', nuvemSenha);
+      req.headers.set(
+          'content-type', 'multipart/form-data; boundary=$fronteira');
+      final bytesCorpo = corpo.toBytes();
+      req.contentLength = bytesCorpo.length;
+      const pedaco = 262144;
+      for (var i = 0; i < bytesCorpo.length; i += pedaco) {
+        final fim = min(i + pedaco, bytesCorpo.length);
+        req.add(bytesCorpo.sublist(i, fim));
+        if (mounted && projeto?.id == p.id) {
+          setState(() => etapa =
+              'Enviando a música ($mb MB) pro motor novo… '
+              '${(fim / bytesCorpo.length * 100).round()}%');
+        }
+      }
+      final resp = await req.close().timeout(const Duration(minutes: 2));
+      final respBytes = await resp.fold<BytesBuilder>(
+          BytesBuilder(), (b, parte) => b..add(parte));
+      cliente.close();
+      if (resp.statusCode != 200) {
+        throw Exception('envio recusado (${resp.statusCode})');
+      }
+      final jobId =
+          (jsonDecode(utf8.decode(respBytes.toBytes())) as Map)['id'];
+      var aplicada = false;
+      while (true) {
+        if (relogio.elapsed.inMinutes >= 6) {
+          throw Exception('demorou demais');
+        }
+        await Future.delayed(const Duration(seconds: 2));
+        final statusBytes = await nuvemGet('/trabalho/$jobId');
+        final status =
+            jsonDecode(utf8.decode(statusBytes as List<int>)) as Map;
+        final prontos =
+            ((status['prontos'] as List?) ?? []).cast<String>();
+        if (prontos.contains('cifra')) {
+          aplicada = await _baixarEAplicarCifra('$jobId', p.id);
+          break;
+        }
+        if (status['fase'] == 'erro' || status['cifra_erro'] != null) {
+          throw Exception(status['cifra_erro'] ?? status['erro'] ?? 'erro');
+        }
+        if (status['fase'] == 'pronto') {
+          throw Exception('terminou sem cifra');
+        }
+        if (mounted && projeto?.id == p.id) {
+          setState(() => etapa =
+              'Motor novo ouvindo a música… ${relogio.elapsed.inSeconds}s');
+        }
+      }
+      if (!aplicada) throw Exception('cifra vazia');
+      if (mounted && projeto?.id == p.id) {
+        final concordam =
+            conferencia.values.where((c) => c['concorda'] == true).length;
+        setState(() => etapa = conferencia.isEmpty
+            ? 'Cifra refeita pelo motor novo (nuvem).'
+            : 'Cifra refeita pelo motor novo (nuvem). O motor do '
+                'aparelho confirma $concordam de ${conferencia.length} '
+                'acordes (✓/⚠ na faixa de acordes).');
+      }
+    } catch (e) {
+      if (mounted && projeto?.id == p.id) {
+        setState(() => etapa =
+            'Não consegui refazer a cifra agora (${relogio.elapsed.inSeconds}s). '
+            'A cifra atual ficou como estava — confira a internet e '
+            'tente de novo.');
+      }
+    } finally {
+      await WakelockPlus.disable();
+      if (mounted) setState(() => refazendoCifra = false);
+    }
+  }
+
   Future<void> conferirCifra() async {
     final p = projeto;
     final a = analysis;
     if (p == null || a == null || conferindo) return;
+    // cifra exibida já é a do motor novo e a do aparelho está
+    // guardada: conferir é local e instantâneo, sem nuvem
+    if (motorCifra == 'btc' && segmentosLocais.isNotEmpty) {
+      setState(() {
+        conferencia = conferirSegmentos(a.segments, segmentosLocais);
+        final concordam =
+            conferencia.values.where((c) => c['concorda'] == true).length;
+        etapa = 'Dupla conferência: o motor do aparelho confirma '
+            '$concordam de ${conferencia.length} acordes do motor novo.';
+      });
+      await salvarMeta();
+      return;
+    }
     setState(() {
       conferindo = true;
       etapa = 'Conferindo a cifra com uma segunda análise…';
@@ -1279,6 +1545,7 @@ class _HomePageState extends State<HomePage> {
         etapa = 'Dupla conferência: $concordam de ${lista.length} acordes '
             'confirmados pela segunda análise.';
       });
+      await salvarMeta();
     } catch (e) {
       setState(() => etapa = 'Não consegui conferir a cifra agora.');
     } finally {
@@ -1352,9 +1619,18 @@ class _HomePageState extends State<HomePage> {
   String simplificar(String nome) {
     if (!cifraSimples) return nome;
     var n = nome.split('/').first;
-    n = n.replaceAll('maj7', '').replaceAll('sus4', '');
+    // sufixos do motor novo reduzem pra tríade mais próxima
+    n = n
+        .replaceAll('m7b5', 'm')
+        .replaceAll('mMaj7', 'm')
+        .replaceAll('maj7', '')
+        .replaceAll('sus4', '')
+        .replaceAll('sus2', '')
+        .replaceAll('aug', '');
     if (n.endsWith('m7')) n = n.substring(0, n.length - 1);
     if (n.endsWith('7')) n = n.substring(0, n.length - 1);
+    if (n.endsWith('m6')) n = n.substring(0, n.length - 1);
+    if (n.endsWith('6')) n = n.substring(0, n.length - 1);
     if (n.endsWith('dim')) n = '${n.substring(0, n.length - 3)}m';
     return n;
   }
@@ -1388,6 +1664,151 @@ class _HomePageState extends State<HomePage> {
     }
     return -1;
   }
+
+  // ---------- scroll sincronizado (Cifra e Compassos) ----------
+  //
+  // Quem manda é a posição do play (ticker de 250 ms): seek, loop,
+  // velocidade e pausa acompanham sozinhos. Só rola quando o item
+  // atual muda e está fora da área confortável (deveRolar, em
+  // logica.dart); arrastar com o dedo pausa o automático da aba.
+
+  GlobalKey _chaveDe(Map<int, GlobalKey> chaves, int i) =>
+      chaves.putIfAbsent(i, () => GlobalKey());
+
+  // Item que o scroll da Cifra deve acompanhar: linha da letra
+  // (a atual, ou a próxima quando está entre linhas; -1 =
+  // introdução), ou o segmento quando ainda não há letra.
+  int get _alvoCifra {
+    if (letra.isEmpty) return currentSegIndex;
+    final atual = currentLyricIndex;
+    if (atual >= 0) return atual;
+    final t = position.inMilliseconds / 1000;
+    if (t < letra.first.inicio) {
+      // introdução só existe se há acorde antes da primeira linha
+      final temIntro = analysis?.segments
+              .any((seg) => seg.end <= letra.first.inicio + 0.5) ??
+          false;
+      return temIntro ? -1 : 0;
+    }
+    for (var i = 0; i < letra.length; i++) {
+      if (letra[i].inicio > t) return i;
+    }
+    return letra.length - 1;
+  }
+
+  int get _alvoCompasso {
+    final a = analysis;
+    if (a == null || a.beats.length < 4) return -1;
+    final total = a.beats.length ~/ 4;
+    final t = position.inMilliseconds / 1000;
+    var batida = 0;
+    for (var i = 0; i < a.beats.length; i++) {
+      if (a.beats[i] <= t) batida = i;
+    }
+    final c = batida ~/ 4;
+    return c >= total ? total - 1 : c;
+  }
+
+  void _checarAutoScroll() {
+    if (tab == 1) {
+      final alvo = _alvoCifra;
+      if (alvo != _ultimoAlvoCifra &&
+          _rolarParaItem(
+            letra.isEmpty ? _chavesCifraAcordes : _chavesCifraLetra,
+            alvo,
+            autoScroll: autoScrollCifra,
+            arrastando: _arrastandoCifra,
+          )) {
+        _ultimoAlvoCifra = alvo;
+      }
+    } else if (tab == 2) {
+      final alvo = _alvoCompasso;
+      if (alvo >= 0 &&
+          alvo != _ultimoAlvoCompasso &&
+          _rolarParaItem(
+            _chavesCompassos,
+            alvo,
+            autoScroll: autoScrollCompassos,
+            arrastando: _arrastandoCompassos,
+          )) {
+        _ultimoAlvoCompasso = alvo;
+      }
+    }
+  }
+
+  // Rola até o item se ele estiver fora da área confortável (ou
+  // sempre, com forcar, no botão "Voltar ao atual"). Devolve false
+  // quando o item ainda não foi construído: quem chama não marca o
+  // alvo como feito e tenta de novo no próximo tick.
+  bool _rolarParaItem(
+    Map<int, GlobalKey> chaves,
+    int indice, {
+    required bool autoScroll,
+    required bool arrastando,
+    bool forcar = false,
+  }) {
+    if (arrastando || (!autoScroll && !forcar)) return true;
+    final ctx = chaves[indice]?.currentContext;
+    if (ctx == null) return false;
+    if (!forcar) {
+      final caixa = ctx.findRenderObject();
+      final viewport =
+          Scrollable.of(ctx).context.findRenderObject();
+      if (caixa is! RenderBox || viewport is! RenderBox) return false;
+      final rolar = deveRolar(
+        autoScroll: autoScroll,
+        arrastando: arrastando,
+        topoItem: caixa.localToGlobal(Offset.zero).dy,
+        alturaItem: caixa.size.height,
+        topoViewport: viewport.localToGlobal(Offset.zero).dy,
+        alturaViewport: viewport.size.height,
+      );
+      if (!rolar) return true;
+    }
+    Scrollable.ensureVisible(
+      ctx,
+      alignment: 0.3,
+      duration: const Duration(milliseconds: 350),
+      curve: Curves.easeInOut,
+    );
+    return true;
+  }
+
+  // Arrastar com o dedo pausa o automático da aba (a animação do
+  // ensureVisible não tem dragDetails, então não se desliga sozinha).
+  bool _aoRolarCifra(ScrollNotification n) {
+    if (n is ScrollStartNotification && n.dragDetails != null) {
+      setState(() {
+        _arrastandoCifra = true;
+        autoScrollCifra = false;
+      });
+    } else if (n is ScrollEndNotification && _arrastandoCifra) {
+      setState(() => _arrastandoCifra = false);
+    }
+    return false;
+  }
+
+  bool _aoRolarCompassos(ScrollNotification n) {
+    if (n is ScrollStartNotification && n.dragDetails != null) {
+      setState(() {
+        _arrastandoCompassos = true;
+        autoScrollCompassos = false;
+      });
+    } else if (n is ScrollEndNotification && _arrastandoCompassos) {
+      setState(() => _arrastandoCompassos = false);
+    }
+    return false;
+  }
+
+  Widget _botaoVoltarAoAtual(VoidCallback onPressed) => Positioned(
+        right: 16,
+        bottom: 16,
+        child: FilledButton.icon(
+          onPressed: onPressed,
+          icon: const Icon(Icons.my_location),
+          label: const Text('Voltar ao atual'),
+        ),
+      );
 
   String fmt(Duration d) {
     final m = d.inMinutes;
@@ -2003,79 +2424,218 @@ class _HomePageState extends State<HomePage> {
             ],
           ),
         ),
-        Expanded(
-          child: letra.isEmpty
-              ? ListView(
-                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 2, 16, 0),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      separando
-                          ? 'A letra chega junto com as trilhas…'
-                          : 'Sem letra ainda. Separe na nuvem pra '
-                              'reconhecer a letra. Os acordes já estão aqui:',
-                      style: TextStyle(color: Colors.grey.shade400),
+                      motorCifra == 'btc'
+                          ? 'Cifra do motor novo (nuvem)'
+                          : 'Cifra do motor do aparelho (reserva — '
+                              'toque em Refazer cifra)',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: motorCifra == 'btc'
+                            ? destaque
+                            : Colors.grey.shade300,
+                      ),
                     ),
-                    const SizedBox(height: 14),
-                    Wrap(
-                      spacing: 14,
-                      runSpacing: 10,
-                      children: [
-                        for (final seg in analysis!.segments)
-                          Text(transposed(seg),
-                              style: const TextStyle(
-                                  fontSize: 21,
-                                  fontWeight: FontWeight.bold,
-                                  color: destaque)),
-                      ],
+                    Text(
+                      'Motor de acordes BTC (ISMIR 2019) · '
+                      'uso não comercial',
+                      style: TextStyle(
+                          fontSize: 11, color: Colors.grey.shade500),
                     ),
                   ],
-                )
-              : ListView.builder(
-                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-                  itemCount: letra.length + (intro.isNotEmpty ? 1 : 0),
-                  itemBuilder: (_, idx) {
-                    if (intro.isNotEmpty && idx == 0) {
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 22),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text('Introdução',
-                                style: TextStyle(
-                                    fontSize: 15,
-                                    color: Colors.grey.shade500)),
-                            const SizedBox(height: 4),
-                            Text(
-                              intro.map(transposed).join('  '),
-                              style: const TextStyle(
-                                  fontSize: 21,
-                                  fontWeight: FontWeight.bold,
-                                  color: destaque),
-                            ),
-                          ],
-                        ),
-                      );
-                    }
-                    final i = intro.isNotEmpty ? idx - 1 : idx;
-                    final linha = letra[i];
-                    final ativa = i == currentLyricIndex;
-                    final acordes = analysis!.segments
-                        .where((s) =>
-                            s.start >= linha.inicio - 0.5 &&
-                            s.start < linha.fim)
-                        .toList();
-                    return GestureDetector(
-                      onTap: () => seekAll(Duration(
-                          milliseconds: (linha.inicio * 1000).round())),
-                      child: Padding(
-                        padding: const EdgeInsets.only(bottom: 20),
-                        child: _linhaComAcordes(linha, acordes, ativa),
-                      ),
-                    );
-                  },
                 ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed:
+                    (refazendoCifra || separando) ? null : refazerCifra,
+                icon: refazendoCifra
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh, size: 18),
+                label: Text(refazendoCifra ? 'Refazendo…' : 'Refazer cifra'),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              letra.isEmpty
+                  ? _cifraSemLetra()
+                  : _cifraComLetra(intro),
+              if (!autoScrollCifra)
+                _botaoVoltarAoAtual(() {
+                  setState(() => autoScrollCifra = true);
+                  _ultimoAlvoCifra = _alvoCifra;
+                  _rolarParaItem(
+                    letra.isEmpty
+                        ? _chavesCifraAcordes
+                        : _chavesCifraLetra,
+                    _alvoCifra,
+                    autoScroll: true,
+                    arrastando: false,
+                    forcar: true,
+                  );
+                }),
+            ],
+          ),
         ),
       ],
+    );
+  }
+
+  // Sem letra: uma linha por acorde, com o tempo em que ele entra.
+  // scrollCacheExtent grande mantém todos os itens construídos, senão o
+  // ensureVisible não alcança item fora da tela.
+  Widget _cifraSemLetra() {
+    final atual = currentSegIndex;
+    return NotificationListener<ScrollNotification>(
+      onNotification: _aoRolarCifra,
+      child: ListView.builder(
+        controller: cifraScroll,
+        scrollCacheExtent: const ScrollCacheExtent.pixels(20000),
+        padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+        itemCount: analysis!.segments.length + 1,
+        itemBuilder: (_, idx) {
+          if (idx == 0) {
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 14),
+              child: Text(
+                separando
+                    ? 'A letra chega junto com as trilhas…'
+                    : 'Sem letra ainda. Separe na nuvem pra '
+                        'reconhecer a letra. Os acordes já estão aqui:',
+                style: TextStyle(color: Colors.grey.shade400),
+              ),
+            );
+          }
+          final i = idx - 1;
+          final seg = analysis!.segments[i];
+          final ativa = i == atual;
+          return GestureDetector(
+            onTap: () => seekAll(
+                Duration(milliseconds: (seg.start * 1000).round())),
+            child: Container(
+              key: _chaveDe(_chavesCifraAcordes, i),
+              margin: const EdgeInsets.only(bottom: 6),
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: ativa
+                    ? destaque.withValues(alpha: 0.18)
+                    : superficie,
+                borderRadius: BorderRadius.circular(12),
+                border: ativa ? Border.all(color: destaque) : null,
+              ),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 52,
+                    child: Text(
+                      fmt(Duration(
+                          milliseconds: (seg.start * 1000).round())),
+                      style: TextStyle(color: Colors.grey.shade400),
+                    ),
+                  ),
+                  Text(
+                    conferencia.containsKey(i)
+                        ? '${transposed(seg)} '
+                            '${conferencia[i]!['concorda'] == true ? '✓' : '⚠'}'
+                        : transposed(seg),
+                    style: TextStyle(
+                      fontSize: 21,
+                      fontWeight: FontWeight.bold,
+                      color: ativa ? Colors.white : destaque,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _cifraComLetra(List<ChordSeg> intro) {
+    final linhaAtual = currentLyricIndex;
+    final naIntro = _alvoCifra == -1;
+    return NotificationListener<ScrollNotification>(
+      onNotification: _aoRolarCifra,
+      child: ListView.builder(
+        controller: cifraScroll,
+        scrollCacheExtent: const ScrollCacheExtent.pixels(20000),
+        padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+        itemCount: letra.length + (intro.isNotEmpty ? 1 : 0),
+        itemBuilder: (_, idx) {
+          if (intro.isNotEmpty && idx == 0) {
+            return Container(
+              key: _chaveDe(_chavesCifraLetra, -1),
+              margin: const EdgeInsets.only(bottom: 14),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: naIntro
+                    ? destaque.withValues(alpha: 0.15)
+                    : Colors.transparent,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Introdução',
+                      style: TextStyle(
+                          fontSize: 15, color: Colors.grey.shade500)),
+                  const SizedBox(height: 4),
+                  Text(
+                    intro.map(transposed).join('  '),
+                    style: const TextStyle(
+                        fontSize: 21,
+                        fontWeight: FontWeight.bold,
+                        color: destaque),
+                  ),
+                ],
+              ),
+            );
+          }
+          final i = intro.isNotEmpty ? idx - 1 : idx;
+          final linha = letra[i];
+          final ativa = i == linhaAtual;
+          final acordes = analysis!.segments
+              .where((s) =>
+                  s.start >= linha.inicio - 0.5 && s.start < linha.fim)
+              .toList();
+          return GestureDetector(
+            onTap: () => seekAll(
+                Duration(milliseconds: (linha.inicio * 1000).round())),
+            child: Container(
+              key: _chaveDe(_chavesCifraLetra, i),
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: ativa
+                    ? destaque.withValues(alpha: 0.15)
+                    : Colors.transparent,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: _linhaComAcordes(linha, acordes, ativa),
+            ),
+          );
+        },
+      ),
     );
   }
 
@@ -2145,73 +2705,112 @@ class _HomePageState extends State<HomePage> {
       compassos.add(a.beats.sublist(i, i + 4));
     }
     final t = position.inMilliseconds / 1000;
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-      itemCount: compassos.length,
-      itemBuilder: (_, c) {
-        final beats = compassos[c];
-        final fim = c + 1 < compassos.length
-            ? compassos[c + 1].first
-            : a.duration;
-        final texto = letra
-            .where((l) => l.inicio < fim && l.fim > beats.first)
-            .map((l) => l.texto)
-            .join(' ');
-        return Padding(
-          padding: const EdgeInsets.only(bottom: 14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('${c + 1}',
-                  style: TextStyle(color: Colors.grey.shade500)),
-              const SizedBox(height: 4),
-              Row(
-                children: [
-                  for (var b = 0; b < 4; b++)
-                    Expanded(
-                      child: GestureDetector(
-                        onTap: () => seekAll(Duration(
-                            milliseconds: (beats[b] * 1000).round())),
-                        child: Container(
-                          height: 64,
-                          margin: EdgeInsets.only(right: b < 3 ? 4 : 0),
-                          decoration: BoxDecoration(
-                            color: t >= beats[b] &&
-                                    t < (b < 3 ? beats[b + 1] : fim)
-                                ? Colors.white
-                                : superficie,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          alignment: Alignment.centerLeft,
-                          padding: const EdgeInsets.only(left: 10),
-                          child: Text(
-                            _acordeEm(beats[b]),
-                            style: TextStyle(
-                              fontSize: 19,
-                              fontWeight: FontWeight.bold,
-                              color: t >= beats[b] &&
-                                      t < (b < 3 ? beats[b + 1] : fim)
-                                  ? Colors.black
-                                  : Colors.grey.shade300,
+    final compassoAtual = _alvoCompasso;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        NotificationListener<ScrollNotification>(
+          onNotification: _aoRolarCompassos,
+          child: ListView.builder(
+            controller: compassosScroll,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(20000),
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+            itemCount: compassos.length,
+            itemBuilder: (_, c) {
+              final beats = compassos[c];
+              final fim = c + 1 < compassos.length
+                  ? compassos[c + 1].first
+                  : a.duration;
+              final texto = letra
+                  .where((l) => l.inicio < fim && l.fim > beats.first)
+                  .map((l) => l.texto)
+                  .join(' ');
+              final atual = c == compassoAtual;
+              return Container(
+                key: _chaveDe(_chavesCompassos, c),
+                margin: const EdgeInsets.only(bottom: 14),
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: atual
+                      ? destaque.withValues(alpha: 0.12)
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(12),
+                  border: atual ? Border.all(color: destaque) : null,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('${c + 1}',
+                        style: TextStyle(color: Colors.grey.shade500)),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        for (var b = 0; b < 4; b++)
+                          Expanded(
+                            child: GestureDetector(
+                              onTap: () => seekAll(Duration(
+                                  milliseconds:
+                                      (beats[b] * 1000).round())),
+                              child: Container(
+                                height: 64,
+                                margin:
+                                    EdgeInsets.only(right: b < 3 ? 4 : 0),
+                                decoration: BoxDecoration(
+                                  color: t >= beats[b] &&
+                                          t < (b < 3 ? beats[b + 1] : fim)
+                                      ? Colors.white
+                                      : superficie,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                alignment: Alignment.centerLeft,
+                                padding: const EdgeInsets.only(left: 10),
+                                child: Text(
+                                  _acordeEm(beats[b]),
+                                  style: TextStyle(
+                                    fontSize: 19,
+                                    fontWeight: FontWeight.bold,
+                                    color: t >= beats[b] &&
+                                            t <
+                                                (b < 3
+                                                    ? beats[b + 1]
+                                                    : fim)
+                                        ? Colors.black
+                                        : Colors.grey.shade300,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
-                        ),
-                      ),
+                      ],
                     ),
-                ],
-              ),
-              if (texto.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Text(texto,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                          fontSize: 16, color: Colors.grey.shade400)),
+                    if (texto.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(texto,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                                fontSize: 16,
+                                color: Colors.grey.shade400)),
+                      ),
+                  ],
                 ),
-            ],
+              );
+            },
           ),
-        );
-      },
+        ),
+        if (!autoScrollCompassos)
+          _botaoVoltarAoAtual(() {
+            setState(() => autoScrollCompassos = true);
+            _ultimoAlvoCompasso = _alvoCompasso;
+            _rolarParaItem(
+              _chavesCompassos,
+              _alvoCompasso,
+              autoScroll: true,
+              arrastando: false,
+              forcar: true,
+            );
+          }),
+      ],
     );
   }
 
@@ -2373,7 +2972,13 @@ class _HomePageState extends State<HomePage> {
           for (var i = 0; i < abas.length; i++)
             Expanded(
               child: GestureDetector(
-                onTap: () => setState(() => tab = i),
+                onTap: () => setState(() {
+                  tab = i;
+                  // entrar na aba confere o scroll já no próximo
+                  // tick, mesmo se o item atual não mudou
+                  _ultimoAlvoCifra = -9999;
+                  _ultimoAlvoCompasso = -9999;
+                }),
                 child: Container(
                   padding: const EdgeInsets.symmetric(vertical: 8),
                   decoration: BoxDecoration(

@@ -77,7 +77,15 @@ class GradeBatidas {
 }
 
 const extensoesSuportadas = [
-  'mp3', 'wav', 'flac', 'm4a', 'mp4', 'mov', 'wma', 'ogg', 'aac',
+  'mp3',
+  'wav',
+  'flac',
+  'm4a',
+  'mp4',
+  'mov',
+  'wma',
+  'ogg',
+  'aac',
 ];
 
 String extensaoDe(String caminhoOuUrl) {
@@ -105,9 +113,9 @@ String nomeDoLink(String url) {
   if (u == null || u.pathSegments.isEmpty) return 'Música do link';
   var nome = Uri.decodeComponent(u.pathSegments.last);
   nome = nome.replaceAll(
-      RegExp(r'\.(mp3|wav|flac|m4a|mp4|mov|wma|ogg|aac)$',
-          caseSensitive: false),
-      '');
+    RegExp(r'\.(mp3|wav|flac|m4a|mp4|mov|wma|ogg|aac)$', caseSensitive: false),
+    '',
+  );
   nome = nome.replaceAll(RegExp(r'[-_]+'), ' ').trim();
   return nome.isEmpty ? 'Música do link' : nome;
 }
@@ -115,8 +123,9 @@ String nomeDoLink(String url) {
 /// Forma de pestana gerada para qualquer acorde (Mi na 6ª corda ou
 /// Lá na 5ª, a de casa mais baixa). Sempre 6 caracteres, um por corda.
 String? formaGerada(String acorde) {
-  final m =
-      RegExp(r'^([A-G]#?)(m7|maj7|m|7|sus4|dim)?$').firstMatch(acorde);
+  final m = RegExp(
+    r'^([A-G]#?)(m7b5|mMaj7|maj7|m7|m6|sus4|sus2|dim|aug|m|7|6)?$',
+  ).firstMatch(acorde);
   if (m == null) return null;
   final raiz = noteNames.indexOf(m.group(1)!);
   if (raiz < 0) return null;
@@ -124,24 +133,362 @@ String? formaGerada(String acorde) {
   final casaE = (raiz - 4 + 12) % 12;
   final casaA = (raiz - 9 + 12) % 12;
   String formaE(int c) => switch (tipo) {
-        'm' => '$c${c + 2}${c + 2}$c$c$c',
-        '7' => '$c${c + 2}$c${c + 1}$c$c',
-        'm7' => '$c${c + 2}$c$c$c$c',
-        'maj7' => '$c${c + 2}${c + 1}${c + 1}$c$c',
-        'sus4' => '$c${c + 2}${c + 2}${c + 2}$c$c',
-        'dim' => 'x${c + 1}${c + 2}$c${c + 1}x',
-        _ => '$c${c + 2}${c + 2}${c + 1}$c$c',
-      };
+    'm' => '$c${c + 2}${c + 2}$c$c$c',
+    '7' => '$c${c + 2}$c${c + 1}$c$c',
+    'm7' => '$c${c + 2}$c$c$c$c',
+    'maj7' => '$c${c + 2}${c + 1}${c + 1}$c$c',
+    'sus4' => '$c${c + 2}${c + 2}${c + 2}$c$c',
+    'sus2' => '$c${c + 2}${c + 4}${c + 4}$c$c',
+    'dim' => 'x${c + 1}${c + 2}$c${c + 1}x',
+    'aug' => '$c${c + 3}${c + 2}${c + 1}${c + 1}$c',
+    'm6' => '$c${c + 2}${c + 2}$c${c + 2}$c',
+    '6' => '$c${c + 2}${c + 2}${c + 1}${c + 2}$c',
+    'mMaj7' => '$c${c + 2}${c + 1}$c$c$c',
+    'm7b5' => '$c${c + 1}$c$c${c + 3}$c',
+    _ => '$c${c + 2}${c + 2}${c + 1}$c$c',
+  };
   String formaA(int c) => switch (tipo) {
-        'm' => 'x$c${c + 2}${c + 2}${c + 1}$c',
-        '7' => 'x$c${c + 2}$c${c + 2}$c',
-        'm7' => 'x$c${c + 2}$c${c + 1}$c',
-        'maj7' => 'x$c${c + 2}${c + 1}${c + 2}$c',
-        'sus4' => 'x$c${c + 2}${c + 2}${c + 3}$c',
-        'dim' => 'x${c + 1}${c + 2}$c${c + 1}x',
-        _ => 'x$c${c + 2}${c + 2}${c + 2}$c',
-      };
+    'm' => 'x$c${c + 2}${c + 2}${c + 1}$c',
+    '7' => 'x$c${c + 2}$c${c + 2}$c',
+    'm7' => 'x$c${c + 2}$c${c + 1}$c',
+    'maj7' => 'x$c${c + 2}${c + 1}${c + 2}$c',
+    'sus4' => 'x$c${c + 2}${c + 2}${c + 3}$c',
+    'sus2' => 'x$c${c + 2}${c + 2}$c$c',
+    'dim' => 'x${c + 1}${c + 2}$c${c + 1}x',
+    'aug' => 'x$c${c + 3}${c + 2}${c + 2}${c + 1}',
+    'm6' => 'x$c${c + 2}${c + 2}${c + 1}${c + 2}',
+    '6' => 'x$c${c + 2}${c + 2}${c + 2}${c + 2}',
+    'mMaj7' => 'x$c${c + 2}${c + 1}${c + 1}$c',
+    'm7b5' => 'x$c${c + 1}${c + 2}${c + 1}${c + 3}',
+    _ => 'x$c${c + 2}${c + 2}${c + 2}$c',
+  };
   final escolhida = casaE <= casaA ? formaE(casaE) : formaA(casaA);
-  // casa escolhida é sempre <= 5, então casa+3 <= 8: um dígito por corda
+  // na forma escolhida casa+4 <= 9: um dígito por corda
   return escolhida.length == 6 ? escolhida : null;
+}
+
+// ---------- cifra do motor BTC (nuvem) ----------
+//
+// O backend devolve cifra.json com rótulos Harte crus:
+// {"motor":"btc","versao":1,"tempo_s":...,"segmentos":[
+//   {"inicio":0.0,"fim":1.1,"acorde":"E"},{"acorde":"B:min7"}...]}
+// Raiz sozinha ou raiz:qualidade; N/X = sem acorde. Aqui o rótulo vira
+// o sufixo limpo que o resto do app já usa, e os segmentos são
+// encaixados nas batidas detectadas no aparelho.
+
+/// Qualidade Harte -> sufixo brasileiro exibido. minmaj7 vira mMaj7
+/// (não simplificado pra m7: é outro acorde, e a forma Simplificada
+/// da tela já reduz pra menor quando o usuário pede).
+const qualidadesBtc = <String, String>{
+  'maj': '',
+  'min': 'm',
+  '7': '7',
+  'maj7': 'maj7',
+  'min7': 'm7',
+  'sus4': 'sus4',
+  'sus2': 'sus2',
+  'dim': 'dim',
+  'dim7': 'dim',
+  'hdim7': 'm7b5',
+  'aug': 'aug',
+  'min6': 'm6',
+  'maj6': '6',
+  'minmaj7': 'mMaj7',
+};
+
+const _raizPc = <String, int>{
+  'C': 0,
+  'C#': 1,
+  'Db': 1,
+  'D': 2,
+  'D#': 3,
+  'Eb': 3,
+  'E': 4,
+  'F': 5,
+  'F#': 6,
+  'Gb': 6,
+  'G': 7,
+  'G#': 8,
+  'Ab': 8,
+  'A': 9,
+  'A#': 10,
+  'Bb': 10,
+  'B': 11,
+  'Cb': 11,
+  'Fb': 4,
+  'E#': 5,
+  'B#': 0,
+};
+
+/// Rótulo BTC -> (raiz em pitch class 0..11, sufixo limpo).
+/// N/X (sem acorde), rótulo vazio ou qualidade desconhecida -> null.
+(int, String)? rotuloBtc(String rotulo) {
+  final r = rotulo.trim();
+  if (r.isEmpty || r == 'N' || r == 'X') return null;
+  final partes = r.split(':');
+  if (partes.length > 2) return null;
+  final raiz = _raizPc[partes[0]];
+  if (raiz == null) return null;
+  if (partes.length == 1) return (raiz, '');
+  final sufixo = qualidadesBtc[partes[1]];
+  if (sufixo == null) return null;
+  return (raiz, sufixo);
+}
+
+/// Um segmento cru do cifra.json, antes do encaixe.
+class SegmentoBtcBruto {
+  SegmentoBtcBruto(this.inicio, this.fim, this.acorde);
+  final double inicio, fim;
+  final String acorde;
+}
+
+double _mediana(List<double> valores) {
+  if (valores.isEmpty) return 0;
+  final ordenados = [...valores]..sort();
+  final meio = ordenados.length ~/ 2;
+  return ordenados.length.isOdd
+      ? ordenados[meio]
+      : (ordenados[meio - 1] + ordenados[meio]) / 2;
+}
+
+/// Encaixa os segmentos do BTC na grade do aparelho:
+/// - início de cada segmento vai pra batida mais próxima (se houver);
+/// - N/X vira continuação do acorde anterior (no começo, do próximo);
+/// - segmento curtíssimo (< 0,4 s ou < meia batida) funde no vizinho
+///   (anterior; se for o primeiro, o próximo estica pra trás);
+/// - iguais adjacentes fundem;
+/// - cobertura de 0 até [duracao] sem buracos.
+/// Sem nenhum acorde reconhecível devolve lista vazia (quem chama
+/// mantém a cifra local). Confiança alta (0.9) e baixo = raiz, porque
+/// o BTC não entrega baixo separado: bassShare 0 impede a exibição
+/// inventar inversão (E/G#) que ninguém mediu.
+List<ChordSeg> encaixarSegmentosBtc(
+  List<SegmentoBtcBruto> brutos, {
+  required double duracao,
+  List<double> beats = const [],
+}) {
+  if (brutos.isEmpty) return const [];
+  final ordenados = [...brutos]..sort((a, b) => a.inicio.compareTo(b.inicio));
+  var fimTotal = duracao;
+  if (fimTotal <= 0) {
+    for (final s in ordenados) {
+      if (s.fim > fimTotal) fimTotal = s.fim;
+    }
+  }
+  if (fimTotal <= 0) return const [];
+
+  // rótulo de cada um; N/X herda do anterior, e os do começo herdam
+  // do primeiro acorde de verdade que aparecer
+  final rotulos = [for (final s in ordenados) rotuloBtc(s.acorde)];
+  (int, String)? anterior;
+  for (var i = 0; i < rotulos.length; i++) {
+    if (rotulos[i] != null) {
+      anterior = rotulos[i];
+    } else {
+      rotulos[i] = anterior;
+    }
+  }
+  (int, String)? proximo;
+  for (var i = rotulos.length - 1; i >= 0; i--) {
+    if (rotulos[i] != null) {
+      proximo = rotulos[i];
+    } else {
+      rotulos[i] = proximo;
+    }
+  }
+  if (rotulos.every((r) => r == null)) return const [];
+
+  double snap(double t) {
+    if (beats.isEmpty) return t;
+    var melhor = beats.first;
+    for (final b in beats) {
+      if ((b - t).abs() < (melhor - t).abs()) melhor = b;
+    }
+    return melhor;
+  }
+
+  // inícios encaixados; o fim de cada um é o início do seguinte
+  final inicios = <double>[];
+  for (var i = 0; i < ordenados.length; i++) {
+    var t = i == 0 ? 0.0 : snap(ordenados[i].inicio);
+    if (t < 0) t = 0;
+    if (t > fimTotal) t = fimTotal;
+    inicios.add(t);
+  }
+  var segmentos = <ChordSeg>[
+    for (var i = 0; i < ordenados.length; i++)
+      ChordSeg(
+        inicios[i],
+        i + 1 < ordenados.length ? inicios[i + 1] : fimTotal,
+        noteNames[rotulos[i]!.$1] + rotulos[i]!.$2,
+        rotulos[i]!.$1,
+        rotulos[i]!.$2,
+        0.9,
+        rotulos[i]!.$1,
+        0,
+      ),
+  ];
+  // snap pode zerar/inverter um segmento (dois inícios na mesma
+  // batida): ele some e o vizinho cobre o trecho
+  segmentos = segmentos.where((s) => s.end > s.start).toList();
+  if (segmentos.isEmpty) return const [];
+
+  void fecharBuracos() {
+    segmentos.first.start = 0;
+    for (var i = 0; i + 1 < segmentos.length; i++) {
+      segmentos[i].end = segmentos[i + 1].start;
+    }
+    segmentos.last.end = fimTotal;
+  }
+
+  void fundirIguais() {
+    final fundidos = <ChordSeg>[];
+    for (final s in segmentos) {
+      if (fundidos.isNotEmpty &&
+          fundidos.last.root == s.root &&
+          fundidos.last.suffix == s.suffix) {
+        fundidos.last.end = s.end;
+      } else {
+        fundidos.add(s);
+      }
+    }
+    segmentos = fundidos;
+  }
+
+  fecharBuracos();
+  fundirIguais();
+
+  final intervalos = <double>[
+    for (var i = 1; i < beats.length; i++)
+      if (beats[i] > beats[i - 1]) beats[i] - beats[i - 1],
+  ];
+  final meiaBatida = _mediana(intervalos) / 2;
+  final minimo = meiaBatida > 0.4 ? meiaBatida : 0.4;
+  while (segmentos.length > 1) {
+    var pior = -1;
+    var menor = double.infinity;
+    for (var i = 0; i < segmentos.length; i++) {
+      final dur = segmentos[i].end - segmentos[i].start;
+      if (dur < minimo && dur < menor) {
+        menor = dur;
+        pior = i;
+      }
+    }
+    if (pior < 0) break;
+    // funde no vizinho: o anterior estica; se é o primeiro, o
+    // próximo estica pra trás até o começo
+    if (pior == 0) {
+      segmentos[1].start = segmentos[0].start;
+    } else {
+      segmentos[pior - 1].end = segmentos[pior].end;
+    }
+    segmentos.removeAt(pior);
+    fecharBuracos();
+    fundirIguais();
+  }
+  fecharBuracos();
+  return segmentos;
+}
+
+/// Lê o cifra.json do contrato e já devolve os segmentos encaixados.
+/// [duracao] é a duração que o app conhece (a do áudio); se vier 0,
+/// usa o tempo_s do próprio arquivo.
+List<ChordSeg> segmentosBtcDeJson(
+  Map<String, dynamic> json, {
+  double duracao = 0,
+  List<double> beats = const [],
+}) {
+  final lista = json['segmentos'];
+  if (lista is! List) return const [];
+  final brutos = <SegmentoBtcBruto>[];
+  var fimAnterior = 0.0;
+  for (var i = 0; i < lista.length; i++) {
+    final s = lista[i];
+    if (s is! Map) continue;
+    // sem início declarado, começa onde o anterior terminou
+    final inicio = (s['inicio'] as num?)?.toDouble() ?? fimAnterior;
+    var fim = (s['fim'] as num?)?.toDouble() ?? 0;
+    if (fim <= inicio) {
+      // sem fim válido: até o próximo início, se houver
+      fim = inicio;
+      for (var j = i + 1; j < lista.length; j++) {
+        final prox = lista[j];
+        if (prox is Map && prox['inicio'] is num) {
+          fim = (prox['inicio'] as num).toDouble();
+          break;
+        }
+      }
+    }
+    brutos.add(SegmentoBtcBruto(inicio, fim, s['acorde'] as String? ?? 'N'));
+    if (fim > fimAnterior) fimAnterior = fim;
+  }
+  final tempoS = (json['tempo_s'] as num?)?.toDouble() ?? 0;
+  return encaixarSegmentosBtc(
+    brutos,
+    duracao: duracao > 0 ? duracao : tempoS,
+    beats: beats,
+  );
+}
+
+/// Família do acorde pra dupla conferência: maior (tríade maior, 7,
+/// maj7, 6, sus, aug) ou menor (m, m7, dim, m7b5, m6, mMaj7).
+String familiaAcorde(String sufixo) => switch (sufixo) {
+  'm' || 'm7' || 'dim' || 'm7b5' || 'm6' || 'mMaj7' => 'menor',
+  _ => 'maior',
+};
+
+/// Dupla conferência local: cada segmento exibido (BTC) é comparado
+/// com o segmento do motor do aparelho que mais sobrepõe no tempo.
+/// Concorda se mesma raiz e mesma família. Devolve o mapa que a tela
+/// já renderiza (índice -> {'concorda': bool, 'local': nome}).
+/// Sem segmentos locais, mapa vazio (nada pra conferir).
+Map<int, Map<String, dynamic>> conferirSegmentos(
+  List<ChordSeg> exibidos,
+  List<ChordSeg> locais,
+) {
+  if (exibidos.isEmpty || locais.isEmpty) return const {};
+  final resultado = <int, Map<String, dynamic>>{};
+  for (var i = 0; i < exibidos.length; i++) {
+    final seg = exibidos[i];
+    ChordSeg? melhor;
+    var maiorSobreposicao = 0.0;
+    for (final local in locais) {
+      final ini = seg.start > local.start ? seg.start : local.start;
+      final fim = seg.end < local.end ? seg.end : local.end;
+      final sobre = fim - ini;
+      if (sobre > maiorSobreposicao) {
+        maiorSobreposicao = sobre;
+        melhor = local;
+      }
+    }
+    if (melhor == null) continue;
+    resultado[i] = {
+      'concorda':
+          melhor.root == seg.root &&
+          familiaAcorde(melhor.suffix) == familiaAcorde(seg.suffix),
+      'local': melhor.chord,
+    };
+  }
+  return resultado;
+}
+
+// ---------- scroll sincronizado ----------
+
+/// Decide se a lista deve rolar até o item atual. Só rola com o
+/// auto-scroll ligado, sem o dedo arrastando, e se o item estiver
+/// fora da área confortável da tela (entre 15% e 75% da altura da
+/// área visível): item já bem visível não gera salto a cada batida.
+/// Posições em coordenadas globais (topo do item e da área visível).
+bool deveRolar({
+  required bool autoScroll,
+  required bool arrastando,
+  required double topoItem,
+  required double alturaItem,
+  required double topoViewport,
+  required double alturaViewport,
+}) {
+  if (!autoScroll || arrastando || alturaViewport <= 0) return false;
+  final confortavelTopo = topoViewport + alturaViewport * 0.15;
+  final confortavelFim = topoViewport + alturaViewport * 0.75;
+  return topoItem < confortavelTopo || topoItem + alturaItem > confortavelFim;
 }
