@@ -21,7 +21,7 @@ class SeparacaoService : Service() {
         val notif: Notification = Notification.Builder(this, "separacao")
             .setContentTitle("Ouvir MP3 — Separador")
             .setContentText(texto)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setSmallIcon(R.drawable.ic_stat_onda)
             .setOngoing(true)
             .build()
         startForeground(7, notif)

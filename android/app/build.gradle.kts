@@ -27,6 +27,11 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // So arm64: sem isso cada plugin arrasta libs de 3 arquiteturas
+        // e o APK incha dezenas de MB a toa.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     signingConfigs {
@@ -74,7 +79,3 @@ flutter {
     source = "../.."
 }
 
-dependencies {
-    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
-    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
-}

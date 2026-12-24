@@ -77,6 +77,76 @@ void _fft(Float64List re, Float64List im) {
   }
 }
 
+/// Rastreia as batidas no envelope de ataques: caminho de maior soma de
+/// ataques com penalidade por intervalo longe do período esperado.
+/// Devolve tempos em segundos, refinados por interpolação parabólica
+/// (o salto do envelope é ~46 ms; sem refino o clique erra até 23 ms).
+List<double> _gradeBatidas(
+    Float32List onsetEnv, double hopTime, double beatDur, double duration) {
+  final n = onsetEnv.length;
+  final periodo = beatDur / hopTime; // em quadros do envelope
+  if (n < 8 || periodo < 2) return [0];
+  var maximo = 0.0;
+  for (final v in onsetEnv) {
+    if (v > maximo) maximo = v;
+  }
+  if (maximo <= 0) return [0];
+  final env = Float64List(n);
+  for (var i = 0; i < n; i++) {
+    env[i] = onsetEnv[i] / maximo;
+  }
+  const peso = 20.0; // rigidez do andamento (validado no Chora Viola)
+  final lo = max(1, (periodo * 0.6).floor());
+  final hi = max(lo + 1, (periodo * 1.45).ceil());
+  final score = Float64List(n);
+  final back = Int32List(n);
+  for (var i = 0; i < n; i++) {
+    var melhor = 0.0; // começar uma sequência nova aqui
+    var melhorJ = -1;
+    final j0 = max(0, i - hi);
+    for (var j = j0; j <= i - lo; j++) {
+      final pen = peso * pow(log((i - j) / periodo), 2);
+      final v = score[j] - pen;
+      if (v > melhor) {
+        melhor = v;
+        melhorJ = j;
+      }
+    }
+    score[i] = env[i] + melhor;
+    back[i] = melhorJ;
+  }
+  // termina na melhor pontuação do trecho final (evita cauda fraca)
+  final inicioFim = max(0, n - (2 * periodo).ceil());
+  var fim = inicioFim;
+  for (var i = inicioFim; i < n; i++) {
+    if (score[i] > score[fim]) fim = i;
+  }
+  final quadros = <int>[];
+  var i = fim;
+  while (i >= 0) {
+    quadros.add(i);
+    i = back[i];
+  }
+  final beats = <double>[];
+  for (final q in quadros.reversed) {
+    var desloc = 0.0;
+    if (q > 0 && q < n - 1) {
+      final denom = env[q - 1] - 2 * env[q] + env[q + 1];
+      if (denom < 0) {
+        desloc = (0.5 * (env[q - 1] - env[q + 1]) / denom).clamp(-1, 1);
+      }
+    }
+    final t = (q + desloc) * hopTime;
+    if (t >= 0 && t < duration) beats.add(t);
+  }
+  if (beats.isEmpty) beats.add(0);
+  // completa o começo se a primeira batida detectada veio tarde
+  while (beats[0] - beatDur >= -0.06) {
+    beats.insert(0, max(0.0, beats[0] - beatDur));
+  }
+  return beats;
+}
+
 Analysis analyzeSamples(Float32List samples, int sampleRate) {
   final duration = samples.length / sampleRate;
   final frameSize = sampleRate > 30000 ? 8192 : 4096;
@@ -155,30 +225,23 @@ Analysis analyzeSamples(Float32List samples, int sampleRate) {
       bestBpm = bpm;
     }
   }
-  final bpm = bestBpm, beatDur = 60 / bpm;
-  var bestOffset = 0.0, bestPhase = -1.0;
-  for (var off = 0.0; off < beatDur; off += onsetHopTime) {
-    var s = 0.0, c = 0;
-    for (var t = off; t < duration; t += beatDur) {
-      final i = (t / onsetHopTime).round();
-      if (i < onsetFrames) {
-        s += onsetEnv[i];
-        c++;
-      }
-    }
-    final score = c > 0 ? s / sqrt(c) : 0.0;
-    if (score > bestPhase) {
-      bestPhase = score;
-      bestOffset = off;
-    }
-  }
-  final beats = <double>[];
-  for (var t = bestOffset; t < duration; t += beatDur) {
-    beats.add(t);
-  }
-  if (beats.isEmpty) beats.add(0);
-  while (beats[0] - beatDur >= -0.06) {
-    beats.insert(0, max(0.0, beats[0] - beatDur));
+  // Grade de batidas por programação dinâmica (estilo Ellis): cada batida
+  // cai num ataque real da música, com o intervalo perto do período do
+  // BPM. Grade fixa (offset + período) deriva quando o BPM estimado erra
+  // por 0,5: em 3 min o clique sai quase 1 s da batida. Aqui a grade
+  // acompanha a música batida a batida, e o metrônomo clica nela.
+  var bpm = bestBpm;
+  final beatDur = 60 / bpm;
+  final beats = _gradeBatidas(onsetEnv, onsetHopTime, beatDur, duration);
+  if (beats.length >= 4) {
+    final intervalos = <double>[
+      for (var i = 1; i < beats.length; i++) beats[i] - beats[i - 1]
+    ]..sort();
+    // média aparada: a mediana quantiza no salto do envelope (~46 ms)
+    final corte = intervalos.length ~/ 10;
+    final miolo = intervalos.sublist(corte, intervalos.length - corte);
+    final medio = miolo.reduce((a, b) => a + b) / miolo.length;
+    if (medio > 0.2 && medio < 2) bpm = 60 / medio;
   }
   // acordes por batida
   final states = <(int, String, List<int>, double, String)>[];

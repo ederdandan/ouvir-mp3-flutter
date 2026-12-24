@@ -17,8 +17,9 @@ import 'package:share_plus/share_plus.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'analise.dart';
+import 'logica.dart';
 
-const appVersion = 'v0.17';
+const appVersion = 'v0.18';
 const nuvemUrl =
     'https://ederssilva-apps--ouvir-mp3-separador-api.us-east.modal.run';
 const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
@@ -142,6 +143,7 @@ class _HomePageState extends State<HomePage> {
   Duration position = Duration.zero;
   Duration duration = Duration.zero;
   Timer? ticker;
+  int _ultimoSalvo = -1;
 
   // metronomo
   bool metroOn = false;
@@ -151,6 +153,8 @@ class _HomePageState extends State<HomePage> {
   double subdiv = 1;
   Timer? metroTimer;
   final clickPlayer = AudioPlayer();
+  final clickAcentoPlayer = AudioPlayer();
+  double _metroUltimaPos = 0;
 
   String arquivoMusica = 'musica.mp3';
   String modoSeparacao = 'voz-cordas';
@@ -172,7 +176,11 @@ class _HomePageState extends State<HomePage> {
       if (loopA != null && loopB != null && position >= loopB!) {
         seekAll(loopA!);
       }
-      if (playing && position.inSeconds % 5 == 0) salvarMeta();
+      if (playing && position.inSeconds % 5 == 0 &&
+          position.inSeconds != _ultimoSalvo) {
+        _ultimoSalvo = position.inSeconds;
+        salvarMeta();
+      }
     });
   }
 
@@ -185,6 +193,7 @@ class _HomePageState extends State<HomePage> {
     }
     originalPlayer.dispose();
     clickPlayer.dispose();
+    clickAcentoPlayer.dispose();
     for (final p in extraPlayers) {
       p.dispose();
     }
@@ -250,6 +259,7 @@ class _HomePageState extends State<HomePage> {
       ],
       if (analysis != null)
         'analise': {
+          'versao': 2,
           'duration': analysis!.duration,
           'bpm': analysis!.bpm,
           'keyName': analysis!.keyName,
@@ -311,26 +321,16 @@ class _HomePageState extends State<HomePage> {
                 Navigator.pop(context);
                 gravarMusica();
               }),
-              _fonte(Icons.play_circle_outline, 'YouTube',
-                  'Cole o link do vídeo e a gente importa o áudio.', () {
+              _fonte(Icons.link, 'Link direto',
+                  'Cole o endereço de um arquivo de música (MP3, M4A...). '
+                  'Link de página de vídeo não funciona aqui.', () {
                 Navigator.pop(context);
-                adicionarYoutube();
-              }),
-              _fonte(Icons.cloud, 'SoundCloud',
-                  'Importe suas faixas do SoundCloud pelo link.', () {
-                Navigator.pop(context);
-                adicionarYoutube();
-              }),
-              _fonte(Icons.link, 'Armazenamento na nuvem',
-                  'Qualquer mídia de URLs públicas. Links de streaming não funcionarão.',
-                  () {
-                Navigator.pop(context);
-                adicionarYoutube();
+                adicionarLinkDireto();
               }),
               const SizedBox(height: 14),
               Text('Formatos compatíveis',
                   style: TextStyle(color: Colors.grey.shade500)),
-              Text('MP3, WAV, FLAC, M4A, MP4, MOV, WMA',
+              Text('MP3, WAV, FLAC, M4A, MP4, MOV, WMA, OGG, AAC e projeto .ouvirmp3',
                   style: TextStyle(color: Colors.grey.shade500)),
             ],
           ),
@@ -391,11 +391,8 @@ class _HomePageState extends State<HomePage> {
     if (picked.isEmpty || picked.first.path == null) return;
     final caminho = picked.first.path!;
     final extEscolhida = caminho.split('.').last.toLowerCase();
-    const suportadas = [
-      'mp3', 'wav', 'flac', 'm4a', 'mp4', 'mov', 'wma', 'ogg', 'aac',
-      'ouvirmp3'
-    ];
-    if (!suportadas.contains(extEscolhida)) {
+    if (!extensoesSuportadas.contains(extEscolhida) &&
+        extEscolhida != 'ouvirmp3') {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: Text(
@@ -407,6 +404,14 @@ class _HomePageState extends State<HomePage> {
       await importarProjeto(caminho);
       return;
     }
+    final nome = picked.first.name
+        .replaceAll(RegExp(r'\.(mp3|wav|flac|m4a|mp4|mov|wma|ogg|aac)$', caseSensitive: false), '');
+    await importarArquivoLocal(caminho, nome);
+  }
+
+  // Copia o arquivo pra dentro do projeto, converte pra WAV quando o
+  // formato nao e mp3/wav (player e analise dominam WAV) e abre separando.
+  Future<void> importarArquivoLocal(String caminho, String nome) async {
     final raiz = await pastaProjetos();
     final id = DateTime.now().millisecondsSinceEpoch.toString();
     final dir = Directory('${raiz.path}/$id');
@@ -427,8 +432,6 @@ class _HomePageState extends State<HomePage> {
         // mantem o original se a conversao falhar
       }
     }
-    final nome = picked.first.name
-        .replaceAll(RegExp(r'\.(mp3|wav|flac|m4a|mp4|mov|wma|ogg)$', caseSensitive: false), '');
     final p = Projeto(id, nome, '', DateTime.now(), dir);
     await abrirProjeto(p, novo: true);
   }
@@ -478,17 +481,31 @@ class _HomePageState extends State<HomePage> {
     await abrirProjeto(p, novo: true);
   }
 
-  Future<void> adicionarYoutube() async {
+  Future<void> adicionarLinkDireto() async {
     final ctrl = TextEditingController();
     final ok = await showDialog<bool>(
       context: context,
       builder: (_) => AlertDialog(
-        title: const Text('Link do YouTube'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-              hintText: 'Cole o link do vídeo…'),
+        title: const Text('Link direto da música'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: ctrl,
+              autofocus: true,
+              keyboardType: TextInputType.url,
+              decoration: const InputDecoration(
+                  hintText: 'https://.../musica.mp3'),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              'Precisa ser o endereço do arquivo (terminando em .mp3, '
+              '.m4a...). Link de página de vídeo não baixa aqui — '
+              'baixe o arquivo no aparelho e use "Apps de Arquivos".',
+              style: TextStyle(color: Colors.grey.shade400, fontSize: 13),
+            ),
+          ],
         ),
         actions: [
           TextButton(
@@ -502,75 +519,105 @@ class _HomePageState extends State<HomePage> {
     );
     final url = ctrl.text.trim();
     if (ok != true || url.isEmpty) return;
-    final raiz = await pastaProjetos();
-    final id = DateTime.now().millisecondsSinceEpoch.toString();
-    final dir = Directory('${raiz.path}/$id');
-    await dir.create(recursive: true);
-    var titulo = 'Do YouTube';
+    if (!linkDiretoValido(url)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text(
+                'Esse link não é de um arquivo de música direto. '
+                'Ele precisa terminar em .mp3, .m4a, .wav etc.')));
+      }
+      return;
+    }
     try {
       setState(() {
         separando = true;
-        etapa = 'Baixando do YouTube…';
+        etapa = 'Baixando a música do link…';
       });
-      const canal = MethodChannel('separador/audio');
-      titulo = await canal.invokeMethod<String>(
-              'youtube', {'url': url, 'pasta': dir.path}) ??
-          titulo;
-      arquivoMusica = 'musica.mp3';
+      final cliente = HttpClient();
+      final req = await cliente
+          .getUrl(Uri.parse(url))
+          .timeout(const Duration(seconds: 30));
+      final resp = await req.close().timeout(const Duration(seconds: 60));
+      if (resp.statusCode != 200) {
+        throw Exception('o servidor respondeu ${resp.statusCode}');
+      }
+      final bytes = BytesBuilder();
+      await for (final parte in resp.timeout(const Duration(minutes: 5))) {
+        bytes.add(parte);
+        if (bytes.length > 90 * 1024 * 1024) {
+          throw Exception('arquivo maior que 90 MB');
+        }
+      }
+      cliente.close();
+      final temp = File(
+          '${(await getTemporaryDirectory()).path}/link.${extensaoDe(url)}');
+      await temp.writeAsBytes(bytes.toBytes());
+      setState(() => separando = false);
+      await importarArquivoLocal(temp.path, nomeDoLink(url));
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: Text('Não consegui baixar esse link: $e')));
       }
       setState(() => separando = false);
-      return;
     }
-    setState(() => separando = false);
-    final p = Projeto(id, titulo, 'YouTube', DateTime.now(), dir);
-    await abrirProjeto(p, novo: true);
   }
 
   Future<void> importarProjeto(String caminho) async {
-    final bytes = await File(caminho).readAsBytes();
-    final zip = ZipDecoder().decodeBytes(bytes);
-    final raiz = await pastaProjetos();
-    final id = DateTime.now().millisecondsSinceEpoch.toString();
-    final dir = Directory('${raiz.path}/$id');
-    await dir.create(recursive: true);
-    for (final f in zip.files) {
-      if (!f.isFile) continue;
-      final nome = f.name.split('/').last;
-      await File('${dir.path}/$nome')
-          .writeAsBytes(f.content as List<int>);
+    try {
+      final bytes = await File(caminho).readAsBytes();
+      final zip = ZipDecoder().decodeBytes(bytes);
+      final raiz = await pastaProjetos();
+      final id = DateTime.now().millisecondsSinceEpoch.toString();
+      final dir = Directory('${raiz.path}/$id');
+      await dir.create(recursive: true);
+      var temMusica = false;
+      for (final f in zip.files) {
+        if (!f.isFile) continue;
+        final nome = f.name.split('/').last;
+        if (nome.startsWith('musica.')) temMusica = true;
+        await File('${dir.path}/$nome')
+            .writeAsBytes(f.content as List<int>);
+      }
+      if (!temMusica) {
+        await dir.delete(recursive: true);
+        throw Exception('o arquivo não tem a música dentro');
+      }
+      // meta ganha o novo id
+      final metaFile = File('${dir.path}/meta.json');
+      var nome = 'Projeto importado';
+      var artista = '';
+      if (await metaFile.exists()) {
+        final meta = jsonDecode(await metaFile.readAsString())
+            as Map<String, dynamic>;
+        nome = meta['nome'] as String? ?? nome;
+        artista = meta['artista'] as String? ?? '';
+        meta['id'] = id;
+        await metaFile.writeAsString(jsonEncode(meta));
+      }
+      await carregarBiblioteca();
+      await abrirProjeto(Projeto(id, nome, artista, DateTime.now(), dir));
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text('Não consegui abrir esse projeto: $e')));
+      }
     }
-    // meta ganha o novo id
-    final metaFile = File('${dir.path}/meta.json');
-    var nome = 'Projeto importado';
-    var artista = '';
-    if (await metaFile.exists()) {
-      final meta = jsonDecode(await metaFile.readAsString())
-          as Map<String, dynamic>;
-      nome = meta['nome'] as String? ?? nome;
-      artista = meta['artista'] as String? ?? '';
-      meta['id'] = id;
-      await metaFile.writeAsString(jsonEncode(meta));
-    }
-    await carregarBiblioteca();
-    await abrirProjeto(Projeto(id, nome, artista, DateTime.now(), dir));
   }
 
   Future<void> exportarProjeto(Projeto p) async {
     final zip = Archive();
     await for (final e in p.dir.list()) {
-      if (e is File) {
+      if (e is File && !e.path.split('/').last.startsWith('envio.')) {
         final bytes = await e.readAsBytes();
         zip.addFile(ArchiveFile(
             e.path.split('/').last, bytes.length, bytes));
       }
     }
     final docs = await getApplicationDocumentsDirectory();
-    final destino =
-        File('${docs.path}/${p.nome.replaceAll(RegExp(r"[^\w ]"), "")}.ouvirmp3');
+    final nomeLimpo = p.nome.replaceAll(RegExp(r"[^\w ]"), "").trim();
+    final destino = File(
+        '${docs.path}/${nomeLimpo.isEmpty ? 'projeto' : nomeLimpo}.ouvirmp3');
     await destino.writeAsBytes(ZipEncoder().encode(zip));
     await SharePlus.instance.share(ShareParams(files: [XFile(destino.path)]));
   }
@@ -648,7 +695,15 @@ class _HomePageState extends State<HomePage> {
       final nome = e.path.split('/').last;
       if (nome.startsWith('musica.')) arquivoMusica = nome;
     }
-    await originalPlayer.setFilePath('${p.dir.path}/$arquivoMusica');
+    try {
+      await originalPlayer.setFilePath('${p.dir.path}/$arquivoMusica');
+    } catch (_) {
+      if (mounted) {
+        setState(() => etapa =
+            'Não consegui abrir o áudio deste projeto. O arquivo pode '
+            'estar corrompido.');
+      }
+    }
     // restaura meta salva
     final metaFile = File('${p.dir.path}/meta.json');
     if (await metaFile.exists()) {
@@ -671,7 +726,7 @@ class _HomePageState extends State<HomePage> {
                 (l['fim'] as num).toDouble(), l['texto'] as String)
         ];
         final a = meta['analise'] as Map<String, dynamic>?;
-        if (a != null) {
+        if (a != null && (a['versao'] as int? ?? 1) >= 2) {
           analysis = Analysis(
             (a['duration'] as num).toDouble(),
             (a['bpm'] as num).toDouble(),
@@ -699,8 +754,12 @@ class _HomePageState extends State<HomePage> {
     for (var i = 0; i < stemFiles.length; i++) {
       final f = File('${p.dir.path}/${stemFiles[i]}.mp3');
       if (await f.exists()) {
-        await players[i].setFilePath(f.path);
-        stemPronta[i] = true;
+        try {
+          await players[i].setFilePath(f.path);
+          stemPronta[i] = true;
+        } catch (_) {
+          // trilha corrompida: fica como nao pronta, da pra reseparar
+        }
       }
     }
     for (var i = 0; i < 8; i++) {
@@ -767,9 +826,11 @@ class _HomePageState extends State<HomePage> {
 
   Future<dynamic> nuvemGet(String caminho) async {
     final cliente = HttpClient();
-    final req = await cliente.getUrl(Uri.parse('$nuvemUrl$caminho'));
+    final req = await cliente
+        .getUrl(Uri.parse('$nuvemUrl$caminho'))
+        .timeout(const Duration(seconds: 30));
     req.headers.set('x-senha', nuvemSenha);
-    final resp = await req.close();
+    final resp = await req.close().timeout(const Duration(seconds: 60));
     final bytes = await resp.fold<BytesBuilder>(
         BytesBuilder(), (b, parte) => b..add(parte));
     cliente.close();
@@ -854,7 +915,7 @@ class _HomePageState extends State<HomePage> {
     final relogio = Stopwatch()..start();
     var trilhasProntas = false;
     try {
-      // Envio leve: WAV de 3 min tem ~32 MB; MP3 192k tem ~4 MB.
+      // Envio leve: WAV de 3 min tem ~32 MB; AAC 192k tem ~4 MB.
       // Converter so a copia do envio acelera muito no 4G/Wi-Fi fraco.
       var caminhoEnvio = '${p.dir.path}/$arquivoMusica';
       var nomeEnvio = arquivoMusica;
@@ -862,12 +923,12 @@ class _HomePageState extends State<HomePage> {
       if (!arquivoMusica.endsWith('.mp3') || tamanhoOriginal > 10 * 1024 * 1024) {
         try {
           setState(() => etapa = 'Comprimindo pra enviar rápido…');
-          await channel.invokeMethod('converterMp3', {
+          await channel.invokeMethod('converterM4a', {
             'entrada': caminhoEnvio,
-            'saida': '${p.dir.path}/envio.mp3',
+            'saida': '${p.dir.path}/envio.m4a',
           });
-          caminhoEnvio = '${p.dir.path}/envio.mp3';
-          nomeEnvio = 'envio.mp3';
+          caminhoEnvio = '${p.dir.path}/envio.m4a';
+          nomeEnvio = 'envio.m4a';
         } catch (_) {
           // sem conversor, envia o original mesmo
         }
@@ -1019,7 +1080,11 @@ class _HomePageState extends State<HomePage> {
   Future<void> _baixarExtras(String jobId, List<String> nomes) async {
     final p = projeto!;
     final baixadas = <String>{};
+    final relogio = Stopwatch()..start();
     while (true) {
+      if (relogio.elapsed.inMinutes > 10) {
+        throw Exception('demorou demais');
+      }
       await Future.delayed(const Duration(seconds: 3));
       final statusBytes = await nuvemGet('/trabalho/$jobId');
       final status =
@@ -1190,7 +1255,11 @@ class _HomePageState extends State<HomePage> {
       cliente.close();
       final jobId =
           (jsonDecode(utf8.decode(bytes.toBytes())) as Map)['id'];
+      final relogio = Stopwatch()..start();
       while (true) {
+        if (relogio.elapsed.inMinutes > 10) {
+          throw Exception('demorou demais');
+        }
         await Future.delayed(const Duration(seconds: 3));
         final sb = await nuvemGet('/trabalho/$jobId');
         final status = jsonDecode(utf8.decode(sb as List<int>)) as Map;
@@ -1254,6 +1323,11 @@ class _HomePageState extends State<HomePage> {
         p.pause();
       }
     } else {
+      if (duration > Duration.zero &&
+          position >= duration - const Duration(milliseconds: 500)) {
+        position = Duration.zero;
+        _metroUltimaPos = 0;
+      }
       for (final p in todos) {
         await p.seek(position);
       }
@@ -1264,7 +1338,12 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> seekAll(Duration d) async {
-    setState(() => position = d);
+    var destino = d;
+    if (destino < Duration.zero) destino = Duration.zero;
+    if (duration > Duration.zero && destino > duration) destino = duration;
+    _metroUltimaPos = destino.inMilliseconds / 1000;
+    setState(() => position = destino);
+    d = destino;
     for (final p in [originalPlayer, ...players, ...extraPlayers]) {
       await p.seek(d);
     }
@@ -1375,9 +1454,9 @@ class _HomePageState extends State<HomePage> {
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14)),
                       ),
-                      onPressed: adicionarYoutube,
-                      icon: const Icon(Icons.play_circle_outline),
-                      label: const Text('Link do YouTube'),
+                      onPressed: adicionarLinkDireto,
+                      icon: const Icon(Icons.link),
+                      label: const Text('Link direto'),
                     ),
                   ),
                 ],
@@ -1419,7 +1498,7 @@ class _HomePageState extends State<HomePage> {
                                 const SizedBox(height: 14),
                                 const Text(
                                   'Nenhuma música ainda.\nToque em “Adicionar música”, '
-                                  'escolha o MP3 e a gente separa os '
+                                  'escolha a música e a gente separa os '
                                   'instrumentos, a cifra e a letra pra você.',
                                   textAlign: TextAlign.center,
                                   style: TextStyle(fontSize: 16),
@@ -1524,8 +1603,12 @@ class _HomePageState extends State<HomePage> {
                         Text(
                           analysis == null
                               ? 'Analisando…'
-                              : 'Tom ${analysis!.keyName} · '
-                                  '${analysis!.bpm.round()} BPM',
+                              : transpose == 0
+                                  ? 'Tom ${analysis!.keyName} · '
+                                      '${analysis!.bpm.round()} BPM'
+                                  : 'Tom ${nomeTomTransposto(analysis!.keyName, transpose)} '
+                                      '(original ${analysis!.keyName}) · '
+                                      '${analysis!.bpm.round()} BPM',
                           style: TextStyle(
                               fontSize: 13, color: Colors.grey.shade400),
                         ),
@@ -1704,14 +1787,20 @@ class _HomePageState extends State<HomePage> {
             ),
           ],
         ),
-        if (!temTrilhas && !separando)
+        if (!separando)
           Padding(
             padding: const EdgeInsets.only(top: 18),
-            child: FilledButton.icon(
-              onPressed: escolherESeparar,
-              icon: const Icon(Icons.cloud_upload),
-              label: const Text('Separar instrumentos na nuvem'),
-            ),
+            child: temTrilhas
+                ? OutlinedButton.icon(
+                    onPressed: escolherESeparar,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Separar de novo / trocar o modo'),
+                  )
+                : FilledButton.icon(
+                    onPressed: escolherESeparar,
+                    icon: const Icon(Icons.cloud_upload),
+                    label: const Text('Separar instrumentos na nuvem'),
+                  ),
           ),
         const SizedBox(height: 18),
         const Text('Estudo',
@@ -1736,8 +1825,11 @@ class _HomePageState extends State<HomePage> {
               onPressed: () => setState(() {
                 if (loopA == null) {
                   loopA = position;
-                } else if (loopB == null) {
+                } else if (loopB == null &&
+                    position > loopA! + const Duration(seconds: 1)) {
                   loopB = position;
+                } else if (loopB == null) {
+                  loopA = position;
                 } else {
                   loopA = loopB = null;
                 }
@@ -1913,9 +2005,31 @@ class _HomePageState extends State<HomePage> {
         ),
         Expanded(
           child: letra.isEmpty
-              ? _vazio(separando
-                  ? 'A letra chega junto com as trilhas…'
-                  : 'Sem letra ainda. Separe na nuvem pra reconhecer a letra.')
+              ? ListView(
+                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+                  children: [
+                    Text(
+                      separando
+                          ? 'A letra chega junto com as trilhas…'
+                          : 'Sem letra ainda. Separe na nuvem pra '
+                              'reconhecer a letra. Os acordes já estão aqui:',
+                      style: TextStyle(color: Colors.grey.shade400),
+                    ),
+                    const SizedBox(height: 14),
+                    Wrap(
+                      spacing: 14,
+                      runSpacing: 10,
+                      children: [
+                        for (final seg in analysis!.segments)
+                          Text(transposed(seg),
+                              style: const TextStyle(
+                                  fontSize: 21,
+                                  fontWeight: FontWeight.bold,
+                                  color: destaque)),
+                      ],
+                    ),
+                  ],
+                )
               : ListView.builder(
                   padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
                   itemCount: letra.length + (intro.isNotEmpty ? 1 : 0),
@@ -2144,49 +2258,9 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  String? _formaGerada(String acorde) {
-    // pestana forma de Mi (raiz na 6a corda) e forma de La (5a corda)
-    final m = RegExp(r'^([A-G]#?)(m7|maj7|m|7|sus4|dim)?\$')
-        .firstMatch(acorde);
-    if (m == null) return null;
-    final raiz = noteNames.indexOf(m.group(1)!);
-    if (raiz < 0) return null;
-    final tipo = m.group(2) ?? '';
-    // deslocamento a partir de Mi (4) e de La (9)
-    final casaE = (raiz - 4 + 12) % 12;
-    final casaA = (raiz - 9 + 12) % 12;
-    String formaE(int c) => switch (tipo) {
-          'm' => '$c${c + 2}${c + 2}$c$c$c',
-          '7' => '$c${c + 2}$c${c + 1}$c$c',
-          'm7' => '$c${c + 2}$c$c$c$c',
-          'maj7' => '$c${c + 2}${c + 1}${c + 1}$c$c',
-          'sus4' => '$c${c + 2}${c + 2}${c + 2}$c$c',
-          'dim' => 'x${c + 1}${c + 2}$c${c + 1}x',
-          _ => '$c${c + 2}${c + 2}${c + 1}$c$c',
-        };
-    String formaA(int c) => switch (tipo) {
-          'm' => 'x$c${c + 2}${c + 2}${c + 1}$c',
-          '7' => 'x$c${c + 2}$c${c + 2}$c',
-          'm7' => 'x$c${c + 2}$c${c + 1}$c',
-          'maj7' => 'x$c${c + 2}${c + 1}${c + 2}$c',
-          'sus4' => 'x$c${c + 2}${c + 2}${c + 3}$c',
-          'dim' => 'x${c + 1}${c + 2}$c${c + 1}x',
-          _ => 'x$c${c + 2}${c + 2}${c + 2}$c',
-        };
-    // casas acima de 9 viram letras no painter (a=10, b=11, c=12...)
-    String codificar(String f) => f
-        .split('')
-        .map((ch) => ch)
-        .join();
-    final escolhida = casaE <= casaA ? formaE(casaE) : formaA(casaA);
-    // painter so entende 1 digito por corda: casa > 9 nao serve
-    if (escolhida.length != 6) return codificar(escolhida);
-    return escolhida;
-  }
-
   Widget _diagrama(String acorde, bool ativo) {
     final base = acorde.split('/').first;
-    final shape = _shapes[base] ?? _formaGerada(base);
+    final shape = _shapes[base] ?? formaGerada(base);
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -2348,31 +2422,35 @@ class _HomePageState extends State<HomePage> {
                 children: [
                   IconButton(
                     icon: const Icon(Icons.remove, size: 34),
-                    onPressed: () {
-                      setState(() => transpose--);
-                      setSheet(() {});
-                      applyAudio();
-                      salvarMeta();
-                    },
+                    onPressed: transpose <= -transposeMax
+                        ? null
+                        : () {
+                            setState(() =>
+                                transpose = clampTranspose(transpose - 1));
+                            setSheet(() {});
+                            applyAudio();
+                            salvarMeta();
+                          },
                   ),
-                  SizedBox(
-                    width: 130,
+                  Expanded(
                     child: Text(
-                      transpose == 0
-                          ? 'Tom original'
-                          : '${transpose > 0 ? '+' : ''}$transpose meio${transpose.abs() == 1 ? '' : 's'}-tom${transpose.abs() == 1 ? '' : 's'}',
+                      descricaoTom(analysis?.keyName, transpose),
                       textAlign: TextAlign.center,
-                      style: const TextStyle(fontSize: 18),
+                      style: const TextStyle(
+                          fontSize: 19, fontWeight: FontWeight.w600),
                     ),
                   ),
                   IconButton(
                     icon: const Icon(Icons.add, size: 34),
-                    onPressed: () {
-                      setState(() => transpose++);
-                      setSheet(() {});
-                      applyAudio();
-                      salvarMeta();
-                    },
+                    onPressed: transpose >= transposeMax
+                        ? null
+                        : () {
+                            setState(() =>
+                                transpose = clampTranspose(transpose + 1));
+                            setSheet(() {});
+                            applyAudio();
+                            salvarMeta();
+                          },
                   ),
                 ],
               ),
@@ -2438,6 +2516,8 @@ class _HomePageState extends State<HomePage> {
                       onChanged: (v) {
                         setState(() => metroVolume = v);
                         setSheet(() {});
+                        clickPlayer.setVolume(v);
+                        clickAcentoPlayer.setVolume(v);
                       },
                     ),
                   ),
@@ -2452,6 +2532,7 @@ class _HomePageState extends State<HomePage> {
                         setState(() => metroPan = v);
                         setSheet(() {});
                       },
+                      onChangeEnd: (_) => _prepararCliques(),
                     ),
                   ),
                 ],
@@ -2488,7 +2569,7 @@ class _HomePageState extends State<HomePage> {
                   IconButton(
                     icon: const Icon(Icons.remove, size: 30),
                     onPressed: () {
-                      setState(() => metroBpm--);
+                      setState(() => metroBpm = (metroBpm - 1).clamp(40, 220));
                       setSheet(() {});
                       applyAudio();
                       _ligarMetro();
@@ -2509,7 +2590,7 @@ class _HomePageState extends State<HomePage> {
                   IconButton(
                     icon: const Icon(Icons.add, size: 30),
                     onPressed: () {
-                      setState(() => metroBpm++);
+                      setState(() => metroBpm = (metroBpm + 1).clamp(40, 220));
                       setSheet(() {});
                       applyAudio();
                       _ligarMetro();
@@ -2518,7 +2599,9 @@ class _HomePageState extends State<HomePage> {
                 ],
               ),
               const Text(
-                'Mudar o BPM muda a velocidade da música junto.',
+                'O clique segue as batidas detectadas da música. '
+                'Mudar o BPM muda a velocidade dela junto.',
+                textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13),
               ),
               TextButton(
@@ -2537,54 +2620,61 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  int _ultimoClique = -1;
+  // O clique segue a GRADE de batidas detectada na música: dispara
+  // quando a posição do play cruza o tempo de uma batida. Velocidade
+  // 0.5x, pausa, seek e loop acompanham porque quem manda é a posição
+  // na mídia — não um relógio solto nem BPM reescalado (eram os dois
+  // defeitos: posição lida de um estado atualizado a cada 250 ms e
+  // batidas divididas pelo fator de BPM, saindo da grade).
+  Future<void> _prepararCliques() async {
+    final docs = await getApplicationDocumentsDirectory();
+    final normal = '${docs.path}/clique.wav';
+    final acento = '${docs.path}/clique-acento.wav';
+    await File(normal).writeAsBytes(_cliqueWav(1800));
+    await File(acento).writeAsBytes(_cliqueWav(2600));
+    await clickPlayer.setFilePath(normal);
+    await clickAcentoPlayer.setFilePath(acento);
+    await clickPlayer.setVolume(metroVolume);
+    await clickAcentoPlayer.setVolume(metroVolume);
+  }
 
   Future<void> _ligarMetro() async {
     metroTimer?.cancel();
     if (!metroOn) return;
-    final docs = await getApplicationDocumentsDirectory();
-    final caminho = '${docs.path}/clique.wav';
-    await File(caminho).writeAsBytes(_cliqueWav());
-    await clickPlayer.setFilePath(caminho);
-    _ultimoClique = -1;
-    // relogio curto: clica quando a posicao cruza uma batida da musica
-    metroTimer = Timer.periodic(const Duration(milliseconds: 30), (_) {
-      if (!playing) return;
+    await _prepararCliques();
+    _metroUltimaPos = position.inMilliseconds / 1000;
+    metroTimer = Timer.periodic(const Duration(milliseconds: 20), (_) {
       final a = analysis;
       if (a == null || a.beats.isEmpty) return;
-      final fator = metroBpm / bpmOriginal;
-      final t = position.inMilliseconds / 1000;
-      // batidas reescaladas pelo BPM escolhido
-      for (var i = 0; i < a.beats.length; i++) {
-        final batida = a.beats[i] / fator;
-        final passo = i + 1 < a.beats.length
-            ? (a.beats[i + 1] - a.beats[i]) / fator
-            : 60 / metroBpm;
-        final subdivisoes = subdiv == 2 ? 2 : 1;
-        for (var sub = 0; sub < subdivisoes; sub++) {
-          final quando = batida + passo * sub / subdivisoes;
-          final id = i * 2 + sub;
-          if (t >= quando && t < quando + 0.09 && _ultimoClique != id) {
-            if (subdiv == 0.5 && i % 2 == 1) continue;
-            _ultimoClique = id;
-            clickPlayer.seek(Duration.zero);
-            clickPlayer.play();
-          }
-        }
-        if (batida > t + 0.2) break;
+      // posição direta do player, sem passar pelo estado da tela
+      final fonte =
+          temTrilhas ? players[stemPronta.indexOf(true)] : originalPlayer;
+      if (!fonte.playing) {
+        _metroUltimaPos = fonte.position.inMilliseconds / 1000;
+        return;
+      }
+      final agora = fonte.position.inMilliseconds / 1000;
+      final de = _metroUltimaPos;
+      _metroUltimaPos = agora;
+      // salto grande = seek/loop: realinha sem clicar no caminho
+      if (agora <= de || agora - de > 1.0) return;
+      for (final clique in GradeBatidas(a.beats).cliquesEntre(de, agora, subdiv)) {
+        final player = clique.acento ? clickAcentoPlayer : clickPlayer;
+        player.seek(Duration.zero);
+        player.play();
       }
     });
   }
 
-  Uint8List _cliqueWav() {
+  Uint8List _cliqueWav(double frequencia) {
     const taxa = 44100;
     const amostras = 2205; // 50 ms
     final pcm = Int16List(amostras * 2);
-    final volL = metroVolume * (metroPan > 0 ? 1 - metroPan : 1);
-    final volR = metroVolume * (metroPan < 0 ? 1 + metroPan : 1);
+    final volL = metroPan > 0 ? 1 - metroPan : 1.0;
+    final volR = metroPan < 0 ? 1 + metroPan : 1.0;
     for (var i = 0; i < amostras; i++) {
       final env = exp(-i / 500);
-      final s = sin(2 * pi * 1800 * i / taxa) * env;
+      final s = sin(2 * pi * frequencia * i / taxa) * env;
       pcm[i * 2] = (s * volL * 30000).round();
       pcm[i * 2 + 1] = (s * volR * 30000).round();
     }
@@ -2629,17 +2719,17 @@ class _FretPainter extends CustomPainter {
     final passoX = w / 5;
     final passoY = (h - topo) / 5;
     // casas e cordas
-    for (var i = 0; i < stemFiles.length; i++) {
+    for (var i = 0; i < 6; i++) {
       canvas.drawLine(
           Offset(margemX + i * passoX, topo), Offset(margemX + i * passoX, h), linha);
     }
-    for (var i = 0; i < stemFiles.length; i++) {
+    for (var i = 0; i < 6; i++) {
       canvas.drawLine(Offset(margemX, topo + i * passoY),
           Offset(margemX + w, topo + i * passoY), linha);
     }
     final texto = TextPainter(textDirection: TextDirection.ltr);
     const cordas = ['E', 'A', 'D', 'G', 'B', 'e'];
-    for (var i = 0; i < stemFiles.length; i++) {
+    for (var i = 0; i < 6; i++) {
       final ch = i < shape.length ? shape[i] : 'x';
       if (ch == 'x' || ch == '0') {
         texto.text = TextSpan(

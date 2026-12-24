@@ -13,9 +13,8 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.concurrent.thread
-import com.yausername.youtubedl_android.YoutubeDL
-import com.yausername.youtubedl_android.YoutubeDLRequest
-import com.yausername.ffmpeg.FFmpeg
+import android.media.MediaCodecInfo
+import android.media.MediaMuxer
 
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -46,74 +45,21 @@ class MainActivity : FlutterActivity() {
                 } else if (call.method == "bgStop") {
                     stopService(Intent(this, SeparacaoService::class.java))
                     result.success(true)
-                } else if (call.method == "youtube") {
-                    val url = call.argument<String>("url")!!
-                    val pasta = call.argument<String>("pasta")!!
-                    thread {
-                        try {
-                            val velho = File(applicationContext.noBackupFilesDir,
-                                "youtubedl-android")
-                            val marca = File(velho, "python311.ok")
-                            if (!marca.exists()) {
-                                velho.deleteRecursively()
-                                velho.mkdirs()
-                                marca.writeText("ok")
-                            }
-                            YoutubeDL.getInstance().init(applicationContext)
-                            FFmpeg.getInstance().init(applicationContext)
-                            try {
-                                YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.STABLE)
-                            } catch (e: Exception) { }
-                            val info = YoutubeDL.getInstance().getInfo(url)
-                            val req = YoutubeDLRequest(url)
-                            req.addOption("-x")
-                            req.addOption("--audio-format", "mp3")
-                            req.addOption("--audio-quality", "192K")
-                            req.addOption("--no-playlist")
-                            req.addOption("-o", "$pasta/musica.%(ext)s")
-                            YoutubeDL.getInstance().execute(req)
-                            runOnUiThread {
-                                result.success(info.title ?: "Do YouTube")
-                            }
-                        } catch (e: Exception) {
-                            runOnUiThread {
-                                result.error("youtube", e.message, null)
-                            }
-                        }
-                    }
-                } else if (call.method == "converterMp3") {
+                } else if (call.method == "converterM4a") {
+                    // Copia leve pro envio (AAC 192k) com o codificador
+                    // do proprio Android — sem ffmpeg embutido, que era
+                    // a maior parte do tamanho do app.
                     val entrada = call.argument<String>("entrada")!!
                     val saida = call.argument<String>("saida")!!
                     thread {
                         try {
-                            FFmpeg.getInstance().init(applicationContext)
-                            // a lib so expoe init; o binario extraido fica na
-                            // pasta do youtubedl-android — procura e roda direto
-                            val base = File(applicationContext.noBackupFilesDir,
-                                "youtubedl-android")
-                            val bin = base.walkTopDown().firstOrNull {
-                                it.isFile && (it.name == "ffmpeg" ||
-                                    it.name == "libffmpeg.so")
-                            } ?: throw Exception("ffmpeg nao encontrado")
-                            bin.setExecutable(true)
-                            // copia leve so pro envio: 192k estereo 44.1k
-                            val pb = ProcessBuilder(bin.absolutePath,
-                                "-y", "-i", entrada, "-vn",
-                                "-ac", "2", "-ar", "44100",
-                                "-b:a", "192k", saida)
-                            pb.environment()["LD_LIBRARY_PATH"] =
-                                bin.parentFile?.absolutePath ?: ""
-                            pb.redirectErrorStream(true)
-                            val proc = pb.start()
-                            proc.inputStream.readBytes()
-                            val rc = proc.waitFor()
-                            if (rc != 0 || !File(saida).exists()) {
-                                throw Exception("ffmpeg rc=$rc")
-                            }
+                            val bruto = decodeToRaw(entrada, 3600, 44100, false)
+                            codificarAac(bruto["path"] as String,
+                                bruto["frames"] as Int, saida)
                             runOnUiThread { result.success(true) }
                         } catch (e: Exception) {
                             runOnUiThread {
-                                result.error("converterMp3", e.message, null)
+                                result.error("converterM4a", e.message, null)
                             }
                         }
                     }
@@ -167,6 +113,89 @@ class MainActivity : FlutterActivity() {
                     result.notImplemented()
                 }
             }
+    }
+
+    private fun codificarAac(rawPath: String, frames: Int, saida: String) {
+        val taxa = 44100
+        val formato = MediaFormat.createAudioFormat(
+            MediaFormat.MIMETYPE_AUDIO_AAC, taxa, 2)
+        formato.setInteger(MediaFormat.KEY_AAC_PROFILE,
+            MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+        formato.setInteger(MediaFormat.KEY_BIT_RATE, 192000)
+        formato.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+        val codec = MediaCodec.createEncoderByType(
+            MediaFormat.MIMETYPE_AUDIO_AAC)
+        codec.configure(formato, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        codec.start()
+        val muxer = MediaMuxer(saida, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var trilha = -1
+        var muxerLigado = false
+        val info = MediaCodec.BufferInfo()
+        val entrada = java.io.FileInputStream(rawPath)
+        var framesLidos = 0
+        var fimEntrada = false
+        var fimSaida = false
+        while (!fimSaida) {
+            if (!fimEntrada) {
+                val idx = codec.dequeueInputBuffer(10000)
+                if (idx >= 0) {
+                    val buf = codec.getInputBuffer(idx)!!
+                    buf.clear()
+                    // 1024 quadros por vez: float estereo -> PCM 16 bits
+                    val quadros = minOf(1024, frames - framesLidos)
+                    if (quadros <= 0) {
+                        codec.queueInputBuffer(idx, 0, 0,
+                            framesLidos * 1000000L / taxa,
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        fimEntrada = true
+                    } else {
+                        val bytes = ByteArray(quadros * 2 * 4)
+                        var lidos = 0
+                        while (lidos < bytes.size) {
+                            val r = entrada.read(bytes, lidos,
+                                bytes.size - lidos)
+                            if (r < 0) break
+                            lidos += r
+                        }
+                        val floats = ByteBuffer.wrap(bytes)
+                            .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                        for (i in 0 until quadros * 2) {
+                            val v = (floats.get(i) * 32767)
+                                .toInt().coerceIn(-32768, 32767)
+                            buf.putShort(v.toShort())
+                        }
+                        codec.queueInputBuffer(idx, 0, quadros * 4,
+                            framesLidos * 1000000L / taxa, 0)
+                        framesLidos += quadros
+                    }
+                }
+            }
+            val outIdx = codec.dequeueOutputBuffer(info, 10000)
+            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                trilha = muxer.addTrack(codec.outputFormat)
+                muxer.start()
+                muxerLigado = true
+            } else if (outIdx >= 0) {
+                val buf = codec.getOutputBuffer(outIdx)!!
+                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                    info.size = 0
+                }
+                if (info.size > 0 && muxerLigado) {
+                    buf.position(info.offset)
+                    buf.limit(info.offset + info.size)
+                    muxer.writeSampleData(trilha, buf, info)
+                }
+                codec.releaseOutputBuffer(outIdx, false)
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                    fimSaida = true
+                }
+            }
+        }
+        entrada.close()
+        codec.stop()
+        codec.release()
+        if (muxerLigado) muxer.stop()
+        muxer.release()
     }
 
     private fun decodeToRaw(path: String, maxSeconds: Int, targetRate: Int, mono: Boolean): Map<String, Any> {
