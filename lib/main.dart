@@ -18,7 +18,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'analise.dart';
 
-const appVersion = 'v0.15';
+const appVersion = 'v0.16';
 const nuvemUrl =
     'https://ederssilva-apps--ouvir-mp3-separador-api.us-east.modal.run';
 const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
@@ -369,12 +369,24 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> adicionarMusica() async {
-    final picked = await FilePicker.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['mp3', 'wav', 'flac', 'm4a', 'mp4', 'mov', 'wma', 'ogg', 'ouvirmp3'],
-    );
+    // Seletor aberto: o filtro por extensao do Android barra m4a
+    // (mime audio/mp4 nao casa com a extensao). Validamos aqui.
+    final picked = await FilePicker.pickFiles(type: FileType.any);
     if (picked.isEmpty || picked.first.path == null) return;
     final caminho = picked.first.path!;
+    final extEscolhida = caminho.split('.').last.toLowerCase();
+    const suportadas = [
+      'mp3', 'wav', 'flac', 'm4a', 'mp4', 'mov', 'wma', 'ogg', 'aac',
+      'ouvirmp3'
+    ];
+    if (!suportadas.contains(extEscolhida)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(
+                'Formato .$extEscolhida nao suportado. Use MP3, WAV, FLAC, M4A, MP4, MOV ou WMA.')));
+      }
+      return;
+    }
     if (caminho.toLowerCase().endsWith('.ouvirmp3')) {
       await importarProjeto(caminho);
       return;
