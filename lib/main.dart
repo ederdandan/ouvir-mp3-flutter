@@ -19,7 +19,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'analise.dart';
 import 'logica.dart';
 
-const appVersion = 'v0.20';
+const appVersion = 'v0.21';
 const nuvemUrl =
     'https://ederssilva-apps--ouvir-mp3-separador-api.us-east.modal.run';
 const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
@@ -75,6 +75,19 @@ class SeparadorApp extends StatelessWidget {
         scaffoldBackgroundColor: fundo,
         colorScheme: const ColorScheme.dark(
             primary: destaque, surface: superficie),
+        // alvo de toque mínimo de 48dp em todo botão (UX item 7)
+        filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(
+              minimumSize: const Size(48, 48)),
+        ),
+        outlinedButtonTheme: OutlinedButtonThemeData(
+          style: OutlinedButton.styleFrom(
+              minimumSize: const Size(48, 48)),
+        ),
+        textButtonTheme: TextButtonThemeData(
+          style:
+              TextButton.styleFrom(minimumSize: const Size(48, 48)),
+        ),
         sliderTheme: const SliderThemeData(
           activeTrackColor: destaque,
           thumbColor: Colors.white,
@@ -94,6 +107,12 @@ class Projeto {
   final DateTime data;
   final Directory dir;
   bool separado = false;
+  // repertório (item 14): tom/BPM/modo no item, recentes, fixar
+  String? tom;
+  double? bpm;
+  String? modo;
+  bool fixado = false;
+  DateTime? ultimoUso;
 }
 
 class LinhaLetra {
@@ -178,6 +197,27 @@ class _HomePageState extends State<HomePage> {
 
   String arquivoMusica = 'musica.mp3';
   String modoSeparacao = 'voz-cordas';
+  // modo lembrado entre músicas (preferencias.json); null = nunca
+  // escolheu, a folha de modos aparece na primeira música
+  String? modoLembrado;
+  // preset do mixer: 'karaoke' | 'so-voz' | 'tudo' | 'personalizado'
+  String presetAtivo = 'tudo';
+  // modo "ouvir original" (item 6): só o original toca
+  bool ouvirOriginal = false;
+  // cifra: leitura limpa é o padrão; tempos e ✓/⚠ só no conferir
+  bool modoConferir = false;
+  double cifraFonte = 1.0;
+  // --- núcleo de áudio: só player audível e pronto toca ---
+  bool _querTocar = false;
+  bool _originalPronto = false;
+  bool _cliquePronto = false;
+  final _trilhaTocando = List.filled(stemFiles.length, false);
+  final _extraTocando = List.filled(8, false);
+  bool _originalTocando = false;
+  bool _cliqueTocando = false;
+  String _ultimaSelecao = '';
+  int _syncGen = 0;
+  bool _entradaEmCurso = false;
   bool get temTrilhas => stemPronta.any((p) => p);
   double get bpmOriginal => analysis?.bpm ?? metroBpm;
 
@@ -187,12 +227,28 @@ class _HomePageState extends State<HomePage> {
     carregarBiblioteca();
     ticker = Timer.periodic(const Duration(milliseconds: 250), (_) {
       if (!mounted || projeto == null) return;
-      final p = temTrilhas ? players[stemPronta.indexOf(true)] : originalPlayer;
+      // posição vem de um player que está tocando de verdade; sem
+      // nenhum audível tocando (tudo mutado), a posição congela e
+      // retoma do mesmo ponto ao desmutar
+      final ref = _playerReferencia();
       setState(() {
-        position = p.position;
-        duration = p.duration ?? duration;
-        playing = p.playing;
+        if (ref != null && ref.playing) {
+          position = ref.position;
+          duration = ref.duration ?? duration;
+        }
+        playing = _querTocar;
       });
+      if (_querTocar &&
+          !_entradaEmCurso &&
+          ref != null &&
+          !ref.playing &&
+          duration > Duration.zero &&
+          position >= duration - const Duration(milliseconds: 400)) {
+        // chegou ao fim: desliga o desejo e limpa quem tocava
+        _querTocar = false;
+        _pausarTocando();
+        setState(() => playing = false);
+      }
       if (loopA != null && loopB != null && position >= loopB!) {
         seekAll(loopA!);
       }
@@ -230,7 +286,35 @@ class _HomePageState extends State<HomePage> {
     return dir;
   }
 
+  Future<File> _arquivoPreferencias() async {
+    final docs = await getApplicationDocumentsDirectory();
+    return File('${docs.path}/preferencias.json');
+  }
+
+  Future<void> _carregarPreferencias() async {
+    try {
+      final f = await _arquivoPreferencias();
+      if (!await f.exists()) return;
+      final pref =
+          jsonDecode(await f.readAsString()) as Map<String, dynamic>;
+      final modo = pref['modoSeparacao'] as String?;
+      if (modo != null && modosSeparacao.containsKey(modo)) {
+        modoLembrado = modo;
+        modoSeparacao = modo;
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _salvarPreferencias() async {
+    try {
+      final f = await _arquivoPreferencias();
+      await f.writeAsString(
+          jsonEncode({'modoSeparacao': modoLembrado}));
+    } catch (_) {}
+  }
+
   Future<void> carregarBiblioteca() async {
+    await _carregarPreferencias();
     final raiz = await pastaProjetos();
     final lista = <Projeto>[];
     await for (final e in raiz.list()) {
@@ -247,11 +331,23 @@ class _HomePageState extends State<HomePage> {
           DateTime.tryParse(meta['data'] as String? ?? '') ?? DateTime.now(),
           e,
         );
-        p.separado = await File('${e.path}/voz.mp3').exists();
+        p.separado = await File('${e.path}/voz.mp3').exists() ||
+            await File('${e.path}/voz.wav').exists();
+        p.modo = meta['modoSeparacao'] as String?;
+        p.fixado = meta['fixado'] as bool? ?? false;
+        p.ultimoUso =
+            DateTime.tryParse(meta['ultimoUso'] as String? ?? '');
+        final a = meta['analise'] as Map<String, dynamic>?;
+        p.tom = a?['keyName'] as String?;
+        p.bpm = (a?['bpm'] as num?)?.toDouble();
         lista.add(p);
       } catch (_) {}
     }
-    lista.sort((a, b) => b.data.compareTo(a.data));
+    // fixados primeiro; depois recentes (último uso, senão criação)
+    lista.sort((a, b) {
+      if (a.fixado != b.fixado) return a.fixado ? -1 : 1;
+      return (b.ultimoUso ?? b.data).compareTo(a.ultimoUso ?? a.data);
+    });
     setState(() {
       projetos
         ..clear()
@@ -291,6 +387,9 @@ class _HomePageState extends State<HomePage> {
       'arquivo': arquivoMusica,
       'cifraSimples': cifraSimples,
       'modoSeparacao': modoSeparacao,
+      'fixado': p.fixado,
+      'ultimoUso': (p.ultimoUso ?? p.data).toIso8601String(),
+      'cifraFonte': cifraFonte,
       'volumes': volumes,
       'letra': [
         for (final l in letra)
@@ -321,109 +420,6 @@ class _HomePageState extends State<HomePage> {
         .writeAsString(jsonEncode(meta));
   }
 
-
-  void _folhaAdicionar() {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: fundo,
-      isScrollControlled: true,
-      builder: (_) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  IconButton(
-                    icon: const Icon(Icons.close),
-                    onPressed: () => Navigator.pop(context),
-                  ),
-                  const Text('Adicione uma música',
-                      style: TextStyle(
-                          fontSize: 20, fontWeight: FontWeight.bold)),
-                ],
-              ),
-              const SizedBox(height: 12),
-              _fonte(Icons.folder, 'Apps de Arquivos',
-                  'Músicas do app Arquivos, Google Drive, Dropbox e mais.',
-                  () {
-                Navigator.pop(context);
-                adicionarMusica();
-              }),
-              _fonte(Icons.photo_library, 'Galeria',
-                  'Importe mídia da galeria do seu dispositivo.', () {
-                Navigator.pop(context);
-                adicionarMusica();
-              }),
-              _fonte(Icons.fiber_manual_record, 'Gravar',
-                  'Grave uma música em formato de áudio.', () {
-                Navigator.pop(context);
-                gravarMusica();
-              }),
-              _fonte(Icons.link, 'Link direto',
-                  'Cole o endereço de um arquivo de música (MP3, M4A...). '
-                  'Link de página de vídeo não funciona aqui.', () {
-                Navigator.pop(context);
-                adicionarLinkDireto();
-              }),
-              const SizedBox(height: 14),
-              Text('Formatos compatíveis',
-                  style: TextStyle(color: Colors.grey.shade500)),
-              Text('MP3, WAV, FLAC, M4A, MP4, MOV, WMA, OGG, AAC e projeto .ouvirmp3',
-                  style: TextStyle(color: Colors.grey.shade500)),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _fonte(
-      IconData icone, String titulo, String descricao, VoidCallback onTap) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Material(
-        color: superficie,
-        borderRadius: BorderRadius.circular(16),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(16),
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Row(
-              children: [
-                Container(
-                  width: 56,
-                  height: 56,
-                  decoration: BoxDecoration(
-                    color: fundo,
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Icon(icone, size: 30, color: destaque),
-                ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(titulo,
-                          style: const TextStyle(
-                              fontSize: 17, fontWeight: FontWeight.bold)),
-                      const SizedBox(height: 4),
-                      Text(descricao,
-                          style: TextStyle(color: Colors.grey.shade400)),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 
   Future<void> adicionarMusica() async {
     // Seletor aberto: o filtro por extensao do Android barra m4a
@@ -713,8 +709,77 @@ class _HomePageState extends State<HomePage> {
     setState(() {});
   }
 
+
+  Future<void> alternarFixado(Projeto p) async {
+    p.fixado = !p.fixado;
+    final metaFile = File('${p.dir.path}/meta.json');
+    if (await metaFile.exists()) {
+      try {
+        final meta =
+            jsonDecode(await metaFile.readAsString()) as Map<String, dynamic>;
+        meta['fixado'] = p.fixado;
+        await metaFile.writeAsString(jsonEncode(meta));
+      } catch (_) {}
+    }
+    await carregarBiblioteca();
+  }
+
+  // "Ver como fica" (item 10): demonstração já separada, gerada no
+  // aparelho sem gastar nuvem. Se já existe, abre a mesma.
+  Future<void> abrirDemo() async {
+    for (final p in projetos) {
+      if (p.id == 'demo') {
+        await abrirProjeto(p);
+        return;
+      }
+    }
+    final raiz = await pastaProjetos();
+    final dir = Directory('${raiz.path}/demo');
+    await dir.create(recursive: true);
+    await File('${dir.path}/musica.wav')
+        .writeAsBytes(gerarWavDemo('original'));
+    await File('${dir.path}/voz.wav').writeAsBytes(gerarWavDemo('voz'));
+    await File('${dir.path}/cordas.wav')
+        .writeAsBytes(gerarWavDemo('cordas'));
+    await File('${dir.path}/resto.wav')
+        .writeAsBytes(gerarWavDemo('resto'));
+    final p = Projeto(
+        'demo', 'Demonstração — ver como fica', '', DateTime.now(), dir);
+    p.separado = true;
+    // meta pronta: abre já separado, com cifra e letra, sem nuvem
+    analysis = Analysis(demoDuracao, demoBpm, batidasDemo(),
+        segmentosDemo(), 'Lá menor', 'Am');
+    letra = [
+      for (final l in demoLetra) LinhaLetra(l.$1, l.$2, l.$3)
+    ];
+    modoSeparacao = 'voz-cordas';
+    transpose = 0;
+    position = Duration.zero;
+    cifraSimples = false;
+    motorCifra = 'local';
+    segmentosLocais = segmentosDemo();
+    projeto = p;
+    await salvarMeta();
+    projeto = null;
+    analysis = null;
+    letra = [];
+    await carregarBiblioteca();
+    await abrirProjeto(p);
+  }
+
   Future<void> abrirProjeto(Projeto p, {bool novo = false}) async {
+    _querTocar = false;
+    _pausarTocando();
+    _ultimaSelecao = '';
+    _cliquePronto = false;
+    _cliqueChave = '';
+    _originalPronto = false;
+    p.ultimoUso = DateTime.now();
     setState(() {
+      presetAtivo = 'tudo';
+      ouvirOriginal = false;
+      modoConferir = false;
+      playing = false;
       projeto = p;
       analysis = null;
       letra = [];
@@ -751,6 +816,8 @@ class _HomePageState extends State<HomePage> {
     }
     try {
       await originalPlayer.setFilePath('${p.dir.path}/$arquivoMusica');
+      _originalPronto = true;
+      duration = originalPlayer.duration ?? Duration.zero;
     } catch (_) {
       if (mounted) {
         setState(() => etapa =
@@ -766,6 +833,9 @@ class _HomePageState extends State<HomePage> {
             as Map<String, dynamic>;
         transpose = meta['transpose'] as int? ?? 0;
         cifraSimples = meta['cifraSimples'] as bool? ?? false;
+        cifraFonte =
+            (meta['cifraFonte'] as num?)?.toDouble().clamp(0.85, 1.4) ??
+                1.0;
         modoSeparacao = meta['modoSeparacao'] as String? ?? 'voz-cordas';
         position = Duration(milliseconds: meta['posicao'] as int? ?? 0);
         final vols = (meta['volumes'] as List?)?.cast<num>();
@@ -817,7 +887,11 @@ class _HomePageState extends State<HomePage> {
       } catch (_) {}
     }
     for (var i = 0; i < stemFiles.length; i++) {
-      final f = File('${p.dir.path}/${stemFiles[i]}.mp3');
+      // mp3 da nuvem; wav na demonstração gerada no aparelho
+      var f = File('${p.dir.path}/${stemFiles[i]}.mp3');
+      if (!await f.exists()) {
+        f = File('${p.dir.path}/${stemFiles[i]}.wav');
+      }
       if (await f.exists()) {
         try {
           await players[i].setFilePath(f.path);
@@ -828,11 +902,18 @@ class _HomePageState extends State<HomePage> {
       }
     }
     for (var i = 0; i < 8; i++) {
-      final f = File('${p.dir.path}/${extraFiles[i]}.mp3');
+      var f = File('${p.dir.path}/${extraFiles[i]}.mp3');
+      if (!await f.exists()) {
+        f = File('${p.dir.path}/${extraFiles[i]}.wav');
+      }
       extraPronta[i] = await f.exists();
       extraVolumes[i] = 0;
       extraMuted[i] = false;
       if (extraPronta[i]) await extraPlayers[i].setFilePath(f.path);
+    }
+    if (duration == Duration.zero && temTrilhas) {
+      duration =
+          players[stemPronta.indexOf(true)].duration ?? Duration.zero;
     }
     setState(() {});
     applyVolumes();
@@ -852,19 +933,30 @@ class _HomePageState extends State<HomePage> {
         await salvarMeta();
       }
     }
+    if (metroOn && analysis != null) _ligarMetro();
     if (novo) {
       await salvarMeta();
-      escolherESeparar();
+      if (modoLembrado != null) {
+        // já escolheu uma vez: separa direto no modo lembrado,
+        // sem decisão técnica no caminho (dá pra trocar depois
+        // em "Separar de novo / trocar o modo")
+        modoSeparacao = modoLembrado!;
+        await salvarMeta();
+        separarNuvem();
+      } else {
+        escolherESeparar();
+      }
     }
   }
 
   Future<void> fecharProjeto() async {
+    _querTocar = false;
+    _pausarTocando();
     await salvarMeta();
-    for (final p in players) {
-      await p.pause();
-    }
-    await originalPlayer.pause();
-    setState(() => projeto = null);
+    setState(() {
+      projeto = null;
+      playing = false;
+    });
     await carregarBiblioteca();
   }
 
@@ -898,6 +990,7 @@ class _HomePageState extends State<HomePage> {
         etapa = '';
       });
       await salvarMeta();
+      if (metroOn) _ligarMetro();
     } catch (e) {
       setState(() => etapa = 'Não consegui analisar os acordes.');
     }
@@ -933,46 +1026,46 @@ class _HomePageState extends State<HomePage> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('O que tem nessa música?',
+              const Text('Como você vai usar?',
                   style: TextStyle(
                       fontSize: 19, fontWeight: FontWeight.bold)),
               const SizedBox(height: 6),
               Text(
-                  'Menos trilhas = separa e baixa bem mais rápido. '
+                  'A gente lembra sua escolha pras próximas músicas. '
                   'Violão e viola vêm juntos na trilha de cordas: '
                   'a tecnologia atual não separa os dois.',
                   style: TextStyle(color: Colors.grey.shade400)),
               const SizedBox(height: 14),
-              _opcaoModo('voz-violao', 'Voz e violão',
-                  '2 trilhas · o mais rápido', Icons.bolt),
-              _opcaoModo('voz-cordas', 'Voz, violão e viola',
-                  'Voz + cordas juntas + resto · rápido',
-                  Icons.music_note),
-              _opcaoModo('banda', 'Banda completa',
-                  '6 trilhas: voz, bateria, baixo, guitarra, piano e outros · mais lento',
-                  Icons.library_music),
+              _opcaoModo('voz-violao', Icons.bolt),
+              _opcaoModo('voz-cordas', Icons.music_note),
+              _opcaoModo('banda', Icons.library_music),
             ],
           ),
         ),
       ),
     );
     if (escolha == null) return;
-    setState(() => modoSeparacao = escolha);
+    setState(() {
+      modoSeparacao = escolha;
+      modoLembrado = escolha;
+    });
+    await _salvarPreferencias();
     await salvarMeta();
     separarNuvem();
   }
 
-  Widget _opcaoModo(String modo, String titulo, String desc, IconData icone) {
+  Widget _opcaoModo(String modo, IconData icone) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Material(
         color: fundo,
         borderRadius: BorderRadius.circular(14),
         child: ListTile(
+          minTileHeight: 64,
           leading: Icon(icone, color: destaque),
-          title: Text(titulo,
+          title: Text(nomeModoSeparacao(modo),
               style: const TextStyle(fontWeight: FontWeight.bold)),
-          subtitle: Text(desc),
+          subtitle: Text(descricaoModoSeparacao(modo)),
           trailing: modoSeparacao == modo
               ? const Icon(Icons.check_circle, color: destaque)
               : null,
@@ -992,7 +1085,7 @@ class _HomePageState extends State<HomePage> {
     if (!arquivoMusica.endsWith('.mp3') ||
         tamanhoOriginal > 10 * 1024 * 1024) {
       try {
-        setState(() => etapa = 'Comprimindo pra enviar rápido…');
+        setState(() => etapa = 'Preparando a música pra enviar…');
         await channel.invokeMethod('converterM4a', {
           'entrada': caminhoEnvio,
           'saida': '${p.dir.path}/envio.m4a',
@@ -1013,7 +1106,7 @@ class _HomePageState extends State<HomePage> {
     setState(() {
       separando = true;
       progresso = 0;
-      etapa = 'Preparando o envio…';
+      etapa = 'Separando no modo “${nomeModoSeparacao(modoSeparacao)}”…';
     });
     await WakelockPlus.enable();
     await channel.invokeMethod('bgStart', {'nome': p.nome, 'motor': 'nuvem'});
@@ -1022,7 +1115,6 @@ class _HomePageState extends State<HomePage> {
     try {
       final (caminhoEnvio, nomeEnvio) = await _prepararEnvio(p);
       final dados = await File(caminhoEnvio).readAsBytes();
-      final mb = (dados.length / 1048576).toStringAsFixed(1);
       const fronteira = '----ouvirmp3fronteira';
       final corpo = BytesBuilder()
         ..add(('--$fronteira\r\n'
@@ -1051,7 +1143,7 @@ class _HomePageState extends State<HomePage> {
         final pct = fim / total;
         setState(() {
           progresso = pct * 0.2;
-          etapa = 'Enviando a música ($mb MB)… ${(pct * 100).round()}%';
+          etapa = 'Enviando a música… ${(pct * 100).round()}%';
         });
       }
       final resp = await req.close();
@@ -1116,8 +1208,6 @@ class _HomePageState extends State<HomePage> {
                 await File(caminho).writeAsBytes(tb as List<int>);
                 final i = stemFiles.indexOf(nome);
                 await players[i].setFilePath(caminho);
-                await players[i].seek(position);
-                if (playing) players[i].play();
                 if (mounted) setState(() => stemPronta[i] = true);
               }
               baixadas.add(nome);
@@ -1139,19 +1229,26 @@ class _HomePageState extends State<HomePage> {
             setState(() {
               separando = false;
               progresso = 1;
-              etapa = 'Trilhas prontas em ${seg}s. Aperte o play! '
+              etapa = 'Pronto! Aperte o play. '
                   'A letra chega em seguida.';
             });
           }
         } else if (!trilhasProntas && mounted) {
           setState(() {
             progresso = 0.2 + 0.8 * (trilhasBaixadas / esperadas.length);
+            // etapas em linguagem simples + play liberado na 1ª
+            // trilha (item 11); o original toca até ela chegar
+            final jaPodeOuvir = trilhasBaixadas >= 1
+                ? ' Já pode apertar o play — o resto chega em seguida.'
+                : '';
             etapa = switch (fase) {
               'na fila' =>
-                'Ligando a nuvem… ${seg}s (a primeira do dia demora mais)',
+                'Ligando a nuvem… a primeira do dia demora um '
+                    'pouquinho mais (${seg}s).',
               'separando' =>
-                'Separando na nuvem… ${seg}s · $trilhasBaixadas de ${esperadas.length} trilhas',
-              'letra' => 'Trilhas prontas! Reconhecendo a letra… ${seg}s',
+                'Separando a voz e os instrumentos… ${seg}s.'
+                    '$jaPodeOuvir',
+              'letra' => 'Ouvindo a letra… ${seg}s.$jaPodeOuvir',
               'pronto' => '',
               _ => etapa,
             };
@@ -1179,12 +1276,10 @@ class _HomePageState extends State<HomePage> {
         setState(() {
           progresso = 1;
           etapa = cifraAplicada
-              ? 'Pronto em ${relogio.elapsed.inSeconds}s, com a cifra '
-                  'do motor novo. Aperte o play!'
-              : 'Pronto em ${relogio.elapsed.inSeconds}s. Aperte o play! '
-                  'A cifra ficou a do aparelho (o motor novo não '
-                  'conseguiu desta vez) — dá pra tocar em Refazer '
-                  'cifra na aba Cifra.';
+              ? 'Pronto! Aperte o play.'
+              : 'Pronto! Aperte o play. A cifra ficou a do aparelho '
+                  'desta vez — dá pra refazer em “Mais opções da '
+                  'cifra”, na aba Cifra.';
         });
       }
     } catch (e) {
@@ -1219,8 +1314,6 @@ class _HomePageState extends State<HomePage> {
         await File(caminho).writeAsBytes(tb as List<int>);
         final i = extraFiles.indexOf(nome);
         await extraPlayers[i].setFilePath(caminho);
-        await extraPlayers[i].seek(position);
-        if (playing) extraPlayers[i].play();
         setState(() {
           extraPronta[i] = true;
           extraVolumes[i] = 0.5;
@@ -1377,14 +1470,13 @@ class _HomePageState extends State<HomePage> {
     }
     setState(() {
       refazendoCifra = true;
-      etapa = 'Refazendo a cifra no motor novo…';
+      etapa = 'Refazendo a cifra…';
     });
     await WakelockPlus.enable();
     final relogio = Stopwatch()..start();
     try {
       final (caminhoEnvio, nomeEnvio) = await _prepararEnvio(p);
       final dados = await File(caminhoEnvio).readAsBytes();
-      final mb = (dados.length / 1048576).toStringAsFixed(1);
       const fronteira = '----ouvirmp3cifra';
       final corpo = BytesBuilder()
         ..add(('--$fronteira\r\n'
@@ -1409,7 +1501,7 @@ class _HomePageState extends State<HomePage> {
         req.add(bytesCorpo.sublist(i, fim));
         if (mounted && projeto?.id == p.id) {
           setState(() => etapa =
-              'Enviando a música ($mb MB) pro motor novo… '
+              'Enviando a música… '
               '${(fim / bytesCorpo.length * 100).round()}%');
         }
       }
@@ -1445,7 +1537,8 @@ class _HomePageState extends State<HomePage> {
         }
         if (mounted && projeto?.id == p.id) {
           setState(() => etapa =
-              'Motor novo ouvindo a música… ${relogio.elapsed.inSeconds}s');
+              'Ouvindo a música pra refazer a cifra… '
+              '${relogio.elapsed.inSeconds}s');
         }
       }
       if (!aplicada) throw Exception('cifra vazia');
@@ -1453,10 +1546,10 @@ class _HomePageState extends State<HomePage> {
         final concordam =
             conferencia.values.where((c) => c['concorda'] == true).length;
         setState(() => etapa = conferencia.isEmpty
-            ? 'Cifra refeita pelo motor novo (nuvem).'
-            : 'Cifra refeita pelo motor novo (nuvem). O motor do '
-                'aparelho confirma $concordam de ${conferencia.length} '
-                'acordes (✓/⚠ na faixa de acordes).');
+            ? 'Cifra refeita!'
+            : 'Cifra refeita! A segunda análise confirma $concordam '
+                'de ${conferencia.length} acordes (✓/⚠ no modo '
+                'conferir).');
       }
     } catch (e) {
       if (mounted && projeto?.id == p.id) {
@@ -1482,8 +1575,8 @@ class _HomePageState extends State<HomePage> {
         conferencia = conferirSegmentos(a.segments, segmentosLocais);
         final concordam =
             conferencia.values.where((c) => c['concorda'] == true).length;
-        etapa = 'Dupla conferência: o motor do aparelho confirma '
-            '$concordam de ${conferencia.length} acordes do motor novo.';
+        etapa = 'Conferência: a segunda análise confirma '
+            '$concordam de ${conferencia.length} acordes.';
       });
       await salvarMeta();
       return;
@@ -1555,7 +1648,7 @@ class _HomePageState extends State<HomePage> {
         };
         concordam =
             lista.where((e) => (e as Map)['concorda'] == true).length;
-        etapa = 'Dupla conferência: $concordam de ${lista.length} acordes '
+        etapa = 'Conferência: $concordam de ${lista.length} acordes '
             'confirmados pela segunda análise.';
       });
       await salvarMeta();
@@ -1566,56 +1659,191 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  // ---------- audio: volumes, tom, velocidade ----------
+  // ---------- audio: só player audível e pronto toca ----------
+  //
+  // v0.20 ligava os até 19 players juntos (original + 9 trilhas +
+  // 8 extras + clique), mutados ou não: cada ExoPlayer decodifica
+  // mesmo com volume 0, e no POCO o som picotava — as trilhas da
+  // nuvem estavam limpas. Agora quem manda é selecionarAudiveis
+  // (logica.dart, com testes): inaudível pausa; ao voltar a ser
+  // audível, entra com seek pra posição atual e play se estiver
+  // tocando. Volume/pitch/velocidade só nos audíveis.
 
-  void applyVolumes() {
-    final anySolo = solo.any((s) => s);
-    for (var i = 0; i < stemFiles.length; i++) {
-      final audible =
-          stemPronta[i] && !muted[i] && (!anySolo || solo[i]);
-      players[i].setVolume(audible ? volumes[i] : 0);
+  SelecaoAudivel get _selecao => selecionarAudiveis(
+        trilhasProntas: stemPronta,
+        trilhasMutadas: muted,
+        trilhasSolo: solo,
+        trilhasVolumes: volumes,
+        extrasProntos: extraPronta,
+        extrasMutados: extraMuted,
+        extrasVolumes: extraVolumes,
+        originalPronto: _originalPronto,
+        ouvirOriginal: ouvirOriginal,
+        metronomoLigado: metroOn,
+        cliquePronto: _cliquePronto,
+      );
+
+  double get _velocidade =>
+      (studySpeed * metroBpm / bpmOriginal).clamp(0.25, 3.0);
+  double get _pitch => pow(2, transpose / 12).toDouble();
+
+  // Player que está tocando de verdade (fonte da posição).
+  AudioPlayer? _playerReferencia() {
+    final tocando = <AudioPlayer>[
+      for (var i = 0; i < players.length; i++)
+        if (_trilhaTocando[i]) players[i],
+      for (var i = 0; i < extraPlayers.length; i++)
+        if (_extraTocando[i]) extraPlayers[i],
+      if (_originalTocando) originalPlayer,
+      if (_cliqueTocando) clickPlayer,
+    ];
+    if (tocando.isEmpty) return null;
+    // quem já está soando manda na posição; quem ainda está no
+    // seek de entrada tem posição velha e não pode mandar
+    for (final p in tocando) {
+      if (p.playing) return p;
     }
-    // original toca ate chegarem todas as trilhas do modo escolhido
-    final esperadas = modosSeparacao[modoSeparacao] ?? stemFiles;
-    final completas = esperadas.every(
-        (nome) => stemPronta[stemFiles.indexOf(nome)]);
-    originalPlayer.setVolume(completas ? 0 : 1);
-    for (var i = 0; i < 8; i++) {
-      extraPlayers[i]
-          .setVolume(extraPronta[i] && !extraMuted[i] ? extraVolumes[i] : 0);
-    }
-    clickPlayer.setVolume(metroOn ? metroVolume : 0);
+    return tocando.first;
   }
 
-  void applyAudio() {
-    final velocidade =
-        (studySpeed * metroBpm / bpmOriginal).clamp(0.25, 3.0);
-    final tom = pow(2, transpose / 12).toDouble();
-    for (final p in [...players, ...extraPlayers, originalPlayer]) {
-      p.setSpeed(velocidade);
-      p.setPitch(tom);
+  Duration get _posicaoAtual {
+    final ref = _playerReferencia();
+    return (ref != null && ref.playing) ? ref.position : position;
+  }
+
+  void _pausarTocando() {
+    for (var i = 0; i < players.length; i++) {
+      if (_trilhaTocando[i]) players[i].pause();
+      _trilhaTocando[i] = false;
     }
-    clickPlayer.setSpeed(velocidade);
+    for (var i = 0; i < extraPlayers.length; i++) {
+      if (_extraTocando[i]) extraPlayers[i].pause();
+      _extraTocando[i] = false;
+    }
+    if (_originalTocando) originalPlayer.pause();
+    if (_cliqueTocando) clickPlayer.pause();
+    _originalTocando = false;
+    _cliqueTocando = false;
+  }
+
+  // Aplica volumes e liga/desliga players conforme a seleção.
+  // Mexer num slider sem mudar a seleção só ajusta volume de quem
+  // já toca — nada de seek/play à toa no arrasto.
+  void applyVolumes() {
+    final sel = _selecao;
+    for (var i = 0; i < players.length; i++) {
+      if (sel.trilhas[i]) players[i].setVolume(volumes[i]);
+    }
+    for (var i = 0; i < extraPlayers.length; i++) {
+      if (sel.extras[i]) extraPlayers[i].setVolume(extraVolumes[i]);
+    }
+    if (sel.original) originalPlayer.setVolume(1);
+    if (sel.clique) clickPlayer.setVolume(metroVolume);
+    if (sel.chave == _ultimaSelecao) return;
+    _ultimaSelecao = sel.chave;
+    _sincronizar(sel);
+  }
+
+  Future<void> _sincronizar(SelecaoAudivel sel) async {
+    final gen = ++_syncGen;
+    final alvo = _posicaoAtual;
+    // quem saiu do audível (ou pausou tudo) para de decodificar
+    for (var i = 0; i < players.length; i++) {
+      if (_trilhaTocando[i] && (!_querTocar || !sel.trilhas[i])) {
+        players[i].pause();
+        _trilhaTocando[i] = false;
+      }
+    }
+    for (var i = 0; i < extraPlayers.length; i++) {
+      if (_extraTocando[i] && (!_querTocar || !sel.extras[i])) {
+        extraPlayers[i].pause();
+        _extraTocando[i] = false;
+      }
+    }
+    if (_originalTocando && (!_querTocar || !sel.original)) {
+      originalPlayer.pause();
+      _originalTocando = false;
+    }
+    if (_cliqueTocando && (!_querTocar || !sel.clique)) {
+      clickPlayer.pause();
+      _cliqueTocando = false;
+    }
+    if (!_querTocar) return;
+    // quem entrou: parâmetros atuais + seek pra posição + play
+    Future<void> entrar(AudioPlayer player, double volume,
+        {bool comPitch = true}) async {
+      player.setVolume(volume);
+      player.setSpeed(_velocidade);
+      if (comPitch) player.setPitch(_pitch);
+      await player.seek(alvo);
+      if (gen == _syncGen && _querTocar) player.play();
+    }
+
+    final entradas = <Future<void>>[];
+    for (var i = 0; i < players.length; i++) {
+      if (sel.trilhas[i] && !_trilhaTocando[i]) {
+        _trilhaTocando[i] = true;
+        entradas.add(entrar(players[i], volumes[i]));
+      }
+    }
+    for (var i = 0; i < extraPlayers.length; i++) {
+      if (sel.extras[i] && !_extraTocando[i]) {
+        _extraTocando[i] = true;
+        entradas.add(entrar(extraPlayers[i], extraVolumes[i]));
+      }
+    }
+    if (sel.original && !_originalTocando) {
+      _originalTocando = true;
+      entradas.add(entrar(originalPlayer, 1));
+    }
+    if (sel.clique && !_cliqueTocando) {
+      _cliqueTocando = true;
+      entradas.add(entrar(clickPlayer, metroVolume, comPitch: false));
+    }
+    if (entradas.isEmpty) return;
+    _entradaEmCurso = true;
+    await Future.wait(entradas);
+    if (gen == _syncGen) _entradaEmCurso = false;
+  }
+
+  // Tom/velocidade só em quem está audível; quem entrar depois
+  // recebe os parâmetros atuais no _sincronizar.
+  void applyAudio() {
+    final sel = _selecao;
+    for (var i = 0; i < players.length; i++) {
+      if (!sel.trilhas[i]) continue;
+      players[i].setSpeed(_velocidade);
+      players[i].setPitch(_pitch);
+    }
+    for (var i = 0; i < extraPlayers.length; i++) {
+      if (!sel.extras[i]) continue;
+      extraPlayers[i].setSpeed(_velocidade);
+      extraPlayers[i].setPitch(_pitch);
+    }
+    if (sel.original) {
+      originalPlayer.setSpeed(_velocidade);
+      originalPlayer.setPitch(_pitch);
+    }
+    if (sel.clique) clickPlayer.setSpeed(_velocidade);
   }
 
   Future<void> togglePlay() async {
-    final todos = [originalPlayer, ...players, ...extraPlayers, clickPlayer];
-    if (playing) {
-      for (final p in todos) {
-        p.pause();
-      }
-    } else {
-      if (duration > Duration.zero &&
-          position >= duration - const Duration(milliseconds: 500)) {
-        position = Duration.zero;
-      }
-      for (final p in todos) {
-        await p.seek(position);
-      }
-      for (final p in todos) {
-        p.play();
-      }
+    if (_querTocar) {
+      _querTocar = false;
+      _syncGen++;
+      _pausarTocando();
+      setState(() => playing = false);
+      return;
     }
+    if (duration > Duration.zero &&
+        position >= duration - const Duration(milliseconds: 500)) {
+      position = Duration.zero;
+    }
+    _querTocar = true;
+    setState(() => playing = true);
+    if (metroOn && !_cliquePronto) _ligarMetro();
+    _ultimaSelecao = '';
+    applyVolumes();
   }
 
   Future<void> seekAll(Duration d) async {
@@ -1623,10 +1851,17 @@ class _HomePageState extends State<HomePage> {
     if (destino < Duration.zero) destino = Duration.zero;
     if (duration > Duration.zero && destino > duration) destino = duration;
     setState(() => position = destino);
-    d = destino;
-    for (final p in [originalPlayer, ...players, ...extraPlayers, clickPlayer]) {
-      await p.seek(d);
-    }
+    // seek só em quem está tocando; inaudível entra já na posição
+    // certa quando voltar a ser audível
+    final alvos = <AudioPlayer>[
+      for (var i = 0; i < players.length; i++)
+        if (_trilhaTocando[i]) players[i],
+      for (var i = 0; i < extraPlayers.length; i++)
+        if (_extraTocando[i]) extraPlayers[i],
+      if (_originalTocando) originalPlayer,
+      if (_cliqueTocando) clickPlayer,
+    ];
+    await Future.wait([for (final p in alvos) p.seek(destino)]);
   }
 
   String simplificar(String nome) {
@@ -1851,7 +2086,7 @@ class _HomePageState extends State<HomePage> {
               padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
               child: Row(
                 children: [
-                  const Text('Play',
+                  const Text('Repertório',
                       style: TextStyle(
                           fontSize: 30, fontWeight: FontWeight.bold)),
                   const Spacer(),
@@ -1860,63 +2095,74 @@ class _HomePageState extends State<HomePage> {
                 ],
               ),
             ),
+            // um botão principal só (item 1); gravar/link secundários
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: destaque,
+                  foregroundColor: Colors.black,
+                  minimumSize: const Size.fromHeight(60),
+                  textStyle: const TextStyle(
+                      fontSize: 18, fontWeight: FontWeight.bold),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16)),
+                ),
+                onPressed: adicionarMusica,
+                icon: const Icon(Icons.add, size: 26),
+                label: const Text('Adicionar música'),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 6, 20, 0),
               child: Row(
                 children: [
-                  Expanded(
-                    child: FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: superficie,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                        shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14)),
-                      ),
-                      onPressed: _folhaAdicionar,
-                      icon: const Icon(Icons.add),
-                      label: const Text('Adicionar música'),
-                    ),
+                  TextButton.icon(
+                    onPressed: gravarMusica,
+                    icon: const Icon(Icons.fiber_manual_record, size: 18),
+                    label: const Text('ou grave'),
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: superficie,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                        shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14)),
-                      ),
-                      onPressed: adicionarLinkDireto,
-                      icon: const Icon(Icons.link),
-                      label: const Text('Link direto'),
-                    ),
+                  TextButton.icon(
+                    onPressed: adicionarLinkDireto,
+                    icon: const Icon(Icons.link, size: 18),
+                    label: const Text('ou cole um link'),
                   ),
+                  const Spacer(),
+                  if (projetos.isEmpty)
+                    TextButton.icon(
+                      onPressed: abrirDemo,
+                      icon: const Icon(Icons.play_circle_outline,
+                          size: 18),
+                      label: const Text('Ver como fica'),
+                    ),
                 ],
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 14, 20, 6),
-              child: TextField(
-                decoration: InputDecoration(
-                  hintText: 'Buscar no repertório…',
-                  prefixIcon: const Icon(Icons.search),
-                  filled: true,
-                  fillColor: superficie,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide.none,
+            // busca só quando há repertório pra buscar (item 1)
+            if (projetos.length >= 4)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 8, 20, 6),
+                child: TextField(
+                  decoration: InputDecoration(
+                    hintText: 'Buscar no repertório…',
+                    prefixIcon: const Icon(Icons.search),
+                    filled: true,
+                    fillColor: superficie,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
                   ),
+                  onChanged: (v) => setState(() => busca = v),
                 ),
-                onChanged: (v) => setState(() => busca = v),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 8, 20, 4),
-              child: Text('Todas (${visiveis.length})',
-                  style: TextStyle(color: Colors.grey.shade400)),
-            ),
+            if (visiveis.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 8, 20, 4),
+                child: Text(
+                    'Suas músicas (${visiveis.length}) · recentes primeiro',
+                    style: TextStyle(color: Colors.grey.shade400)),
+              ),
             Expanded(
               child: carregandoBiblioteca
                   ? const Center(child: CircularProgressIndicator())
@@ -1937,6 +2183,14 @@ class _HomePageState extends State<HomePage> {
                                   textAlign: TextAlign.center,
                                   style: TextStyle(fontSize: 16),
                                 ),
+                                const SizedBox(height: 18),
+                                OutlinedButton.icon(
+                                  onPressed: abrirDemo,
+                                  icon: const Icon(
+                                      Icons.play_circle_outline),
+                                  label: const Text(
+                                      'Ver como fica (demonstração)'),
+                                ),
                               ],
                             ),
                           ),
@@ -1945,10 +2199,18 @@ class _HomePageState extends State<HomePage> {
                           itemCount: visiveis.length,
                           itemBuilder: (_, i) {
                             final p = visiveis[i];
+                            final detalhes = [
+                              if (p.tom != null) 'Tom ${p.tom}',
+                              if (p.bpm != null)
+                                '${p.bpm!.round()} BPM',
+                              if (p.separado && p.modo != null)
+                                nomeModoSeparacao(p.modo!),
+                            ].join(' · ');
                             return ListTile(
+                              minTileHeight: 72,
                               leading: Container(
-                                width: 52,
-                                height: 52,
+                                width: 56,
+                                height: 56,
                                 decoration: BoxDecoration(
                                   color: superficie,
                                   borderRadius: BorderRadius.circular(10),
@@ -1958,15 +2220,29 @@ class _HomePageState extends State<HomePage> {
                                       ? Icons.graphic_eq
                                       : Icons.music_note,
                                   color: destaque,
+                                  size: 28,
                                 ),
                               ),
-                              title: Text(p.nome,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis),
+                              title: Row(
+                                children: [
+                                  if (p.fixado) ...[
+                                    const Icon(Icons.push_pin,
+                                        size: 16, color: destaque),
+                                    const SizedBox(width: 4),
+                                  ],
+                                  Expanded(
+                                    child: Text(p.nome,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis),
+                                  ),
+                                ],
+                              ),
                               subtitle: Text(
-                                p.separado
-                                    ? 'Separado · pronto pra tocar'
-                                    : 'Ainda não separado',
+                                detalhes.isNotEmpty
+                                    ? detalhes
+                                    : p.separado
+                                        ? 'Separado · pronto pra tocar'
+                                        : 'Ainda não separado',
                                 style:
                                     TextStyle(color: Colors.grey.shade500),
                               ),
@@ -1975,16 +2251,22 @@ class _HomePageState extends State<HomePage> {
                                   if (v == 'exportar') exportarProjeto(p);
                                   if (v == 'apagar') apagarProjeto(p);
                                   if (v == 'renomear') renomearProjeto(p);
+                                  if (v == 'fixar') alternarFixado(p);
                                 },
-                                itemBuilder: (_) => const [
+                                itemBuilder: (_) => [
                                   PopupMenuItem(
+                                      value: 'fixar',
+                                      child: Text(p.fixado
+                                          ? 'Desafixar do repertório'
+                                          : 'Fixar no repertório')),
+                                  const PopupMenuItem(
                                       value: 'exportar',
                                       child: Text(
-                                          'Compartilhar projeto (.ouvirmp3)')),
-                                  PopupMenuItem(
+                                          'Compartilhar (abre já separado)')),
+                                  const PopupMenuItem(
                                       value: 'renomear',
                                       child: Text('Renomear')),
-                                  PopupMenuItem(
+                                  const PopupMenuItem(
                                       value: 'apagar',
                                       child: Text('Apagar')),
                                 ],
@@ -2012,7 +2294,7 @@ class _HomePageState extends State<HomePage> {
                 children: [
                   IconButton(
                     icon: const Icon(Icons.keyboard_arrow_down),
-                    tooltip: 'Voltar pra biblioteca',
+                    tooltip: 'Voltar pro repertório',
                     onPressed: fecharProjeto,
                   ),
                   Container(
@@ -2034,25 +2316,48 @@ class _HomePageState extends State<HomePage> {
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                                 fontSize: 16, fontWeight: FontWeight.bold)),
-                        Text(
-                          analysis == null
-                              ? 'Analisando…'
-                              : transpose == 0
-                                  ? 'Tom ${analysis!.keyName} · '
-                                      '${analysis!.bpm.round()} BPM'
-                                  : 'Tom ${nomeTomTransposto(analysis!.keyName, transpose)} '
-                                      '(original ${analysis!.keyName}) · '
-                                      '${analysis!.bpm.round()} BPM',
-                          style: TextStyle(
-                              fontSize: 13, color: Colors.grey.shade400),
+                        InkWell(
+                          onTap: analysis == null ? null : _detalhesSheet,
+                          child: Padding(
+                            padding:
+                                const EdgeInsets.symmetric(vertical: 4),
+                            child: Text(
+                              analysis == null
+                                  ? 'Analisando…'
+                                  : transpose == 0
+                                      ? 'Tom ${analysis!.keyName} · '
+                                          '${analysis!.bpm.round()} BPM'
+                                      : 'Tom ${nomeTomTransposto(analysis!.keyName, transpose)} '
+                                          '(${transpose > 0 ? '+' : ''}$transpose) · '
+                                          '${analysis!.bpm.round()} BPM',
+                              style: TextStyle(
+                                  fontSize: 13,
+                                  color: Colors.grey.shade400),
+                            ),
+                          ),
                         ),
                       ],
                     ),
                   ),
-                  IconButton(
-                    icon: const Icon(Icons.ios_share),
-                    tooltip: 'Compartilhar projeto',
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 2, 16, 0),
+              child: Row(
+                children: [
+                  OutlinedButton.icon(
                     onPressed: () => exportarProjeto(p),
+                    icon: const Icon(Icons.ios_share, size: 18),
+                    label: const Text('Compartilhar'),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'manda pra quem for tocar junto — abre já separado',
+                      style: TextStyle(
+                          fontSize: 12, color: Colors.grey.shade500),
+                    ),
                   ),
                 ],
               ),
@@ -2108,6 +2413,68 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+
+  // Detalhes que saíram do topo (item 4): só quem quer, toca.
+  void _detalhesSheet() {
+    final a = analysis;
+    if (a == null) return;
+    final confianca = a.segments.isEmpty
+        ? 0
+        : (a.segments.map((s) => s.confidence).reduce((x, y) => x + y) /
+                a.segments.length *
+                100)
+            .round();
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: superficie,
+      builder: (_) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Detalhes da música',
+                  style:
+                      TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 14),
+              _detalhe('Tom original', a.keyName),
+              if (transpose != 0)
+                _detalhe('Tom atual',
+                    '${nomeTomTransposto(a.keyName, transpose)} '
+                    '(${transpose > 0 ? '+' : ''}$transpose)'),
+              _detalhe('Andamento', '${a.bpm.round()} BPM'),
+              _detalhe('Duração',
+                  fmt(Duration(milliseconds: (a.duration * 1000).round()))),
+              _detalhe('Compassos', '${a.beats.length ~/ 4}'),
+              _detalhe('Modo de separação',
+                  nomeModoSeparacao(modoSeparacao)),
+              _detalhe(
+                  'Cifra',
+                  motorCifra == 'btc'
+                      ? 'motor novo (nuvem)'
+                      : 'motor do aparelho (reserva)'),
+              _detalhe('Confiança média dos acordes', '$confianca%'),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _detalhe(String rotulo, String valor) => Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Row(
+          children: [
+            Expanded(
+                child: Text(rotulo,
+                    style: TextStyle(color: Colors.grey.shade400))),
+            Text(valor,
+                style: const TextStyle(fontWeight: FontWeight.w600)),
+          ],
+        ),
+      );
+
   Widget _faixaAcordes() {
     final a = analysis!;
     final atual = currentSegIndex;
@@ -2134,7 +2501,7 @@ class _HomePageState extends State<HomePage> {
               alignment: Alignment.centerLeft,
               padding: const EdgeInsets.only(left: 10),
               child: Text(
-                conferencia.containsKey(i)
+                modoConferir && conferencia.containsKey(i)
                     ? '${transposed(seg)} ${conferencia[i]!['concorda'] == true ? '✓' : '⚠'}'
                     : transposed(seg),
                 style: TextStyle(
@@ -2157,41 +2524,108 @@ class _HomePageState extends State<HomePage> {
         _ => _mixerTab(),
       };
 
+  // Presets do mixer (item 5): ativo destacado; mexer na mão
+  // vira "Personalizado". Preset também sai do "ouvir original".
+  void _aplicarPreset(String preset) {
+    setState(() {
+      presetAtivo = preset;
+      ouvirOriginal = false;
+      switch (preset) {
+        case 'karaoke':
+          muted[0] = true;
+          solo.fillRange(0, stemFiles.length, false);
+          extraMuted.fillRange(0, 8, true);
+        case 'so-voz':
+          solo.fillRange(0, stemFiles.length, false);
+          solo[0] = true;
+          muted[0] = false;
+        case 'tudo':
+          muted.fillRange(0, stemFiles.length, false);
+          solo.fillRange(0, stemFiles.length, false);
+          extraMuted.fillRange(0, 8, false);
+      }
+    });
+    applyVolumes();
+  }
+
+  void _mexeuNaMao() {
+    if (presetAtivo != 'personalizado') {
+      setState(() => presetAtivo = 'personalizado');
+    }
+  }
+
   Widget _mixerTab() {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
       children: [
         Row(
           children: [
-            _presetBtn('Karaokê', () {
-              setState(() {
-                muted[0] = true;
-                solo.fillRange(0, stemFiles.length, false);
-              });
-              applyVolumes();
-            }),
+            _presetBtn('Karaokê', 'karaoke'),
             const SizedBox(width: 8),
-            _presetBtn('Só a voz', () {
-              setState(() {
-                solo.fillRange(0, stemFiles.length, false);
-                solo[0] = true;
-                muted[0] = false;
-              });
-              applyVolumes();
-            }),
+            _presetBtn('Só a voz', 'so-voz'),
             const SizedBox(width: 8),
-            _presetBtn('Tudo', () {
-              setState(() {
-                muted.fillRange(0, stemFiles.length, false);
-                solo.fillRange(0, stemFiles.length, false);
-              });
-              applyVolumes();
-            }),
+            _presetBtn('Tudo', 'tudo'),
           ],
         ),
+        if (presetAtivo == 'personalizado')
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Row(
+              children: [
+                const Icon(Icons.tune, size: 18, color: destaque),
+                const SizedBox(width: 6),
+                const Text('Personalizado — do seu jeito',
+                    style: TextStyle(color: destaque)),
+              ],
+            ),
+          ),
         const SizedBox(height: 10),
+        // Original (item 6): antes de separar é ele que toca;
+        // depois vira botão discreto, fora da lista de trilhas
+        if (!temTrilhas)
+          Container(
+            padding: const EdgeInsets.all(14),
+            margin: const EdgeInsets.only(bottom: 8),
+            decoration: BoxDecoration(
+              color: superficie,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.music_note, color: destaque),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(separando
+                      ? 'Original tocando enquanto separa…'
+                      : 'Original — ainda não separado'),
+                ),
+              ],
+            ),
+          )
+        else
+          Align(
+            alignment: Alignment.centerLeft,
+            child: ouvirOriginal
+                ? FilledButton.icon(
+                    onPressed: () {
+                      setState(() => ouvirOriginal = false);
+                      applyVolumes();
+                    },
+                    icon: const Icon(Icons.graphic_eq),
+                    label: const Text('Voltar pras trilhas'),
+                  )
+                : OutlinedButton.icon(
+                    onPressed: () {
+                      setState(() => ouvirOriginal = true);
+                      applyVolumes();
+                    },
+                    icon: const Icon(Icons.music_note),
+                    label: const Text('Ouvir original'),
+                  ),
+          ),
+        const SizedBox(height: 6),
         for (var i = 0; i < stemFiles.length; i++)
-          if (stemPronta[i] || !temTrilhas && i < 6) _linhaTrilha(i),
+          if (stemPronta[i]) _linhaTrilha(i),
         if (extraPronta.any((p) => p)) ...[
           const SizedBox(height: 14),
           const Text('Adicionados',
@@ -2245,14 +2679,10 @@ class _HomePageState extends State<HomePage> {
             for (final v in [0.5, 0.75, 1.0])
               Padding(
                 padding: const EdgeInsets.only(right: 8),
-                child: ChoiceChip(
-                  label: Text('${v}x'),
-                  selected: studySpeed == v,
-                  onSelected: (_) {
-                    setState(() => studySpeed = v);
-                    applyAudio();
-                  },
-                ),
+                child: _opcaoBtn('${v}x', studySpeed == v, () {
+                  setState(() => studySpeed = v);
+                  applyAudio();
+                }),
               ),
             const Spacer(),
             TextButton(
@@ -2280,12 +2710,23 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _presetBtn(String label, VoidCallback onTap) => Expanded(
-        child: OutlinedButton(
-          onPressed: temTrilhas ? onTap : null,
-          child: Text(label),
-        ),
+  Widget _presetBtn(String label, String preset) => Expanded(
+        child: presetAtivo == preset
+            ? FilledButton(
+                onPressed: temTrilhas ? () => _aplicarPreset(preset) : null,
+                child: Text(label),
+              )
+            : OutlinedButton(
+                onPressed: temTrilhas ? () => _aplicarPreset(preset) : null,
+                child: Text(label),
+              ),
       );
+
+  // Botão de opção com alvo de 48dp (substitui ChoiceChip baixo)
+  Widget _opcaoBtn(String label, bool ativo, VoidCallback onTap) =>
+      ativo
+          ? FilledButton(onPressed: onTap, child: Text(label))
+          : OutlinedButton(onPressed: onTap, child: Text(label));
 
   Widget _linhaTrilha(int i) {
     final pronta = stemPronta[i];
@@ -2315,6 +2756,7 @@ class _HomePageState extends State<HomePage> {
               onChanged: pronta
                   ? (v) {
                       setState(() => volumes[i] = v);
+                      _mexeuNaMao();
                       applyVolumes();
                     }
                   : null,
@@ -2323,11 +2765,13 @@ class _HomePageState extends State<HomePage> {
           ),
           _botaoMS('Mudo', muted[i], pronta, () {
             setState(() => muted[i] = !muted[i]);
+            _mexeuNaMao();
             applyVolumes();
           }),
           const SizedBox(width: 6),
           _botaoMS('Solo', solo[i], pronta, () {
             setState(() => solo[i] = !solo[i]);
+            _mexeuNaMao();
             applyVolumes();
           }),
         ],
@@ -2356,12 +2800,14 @@ class _HomePageState extends State<HomePage> {
               value: extraVolumes[i],
               onChanged: (v) {
                 setState(() => extraVolumes[i] = v);
+                _mexeuNaMao();
                 applyVolumes();
               },
             ),
           ),
           _botaoMS('Mudo', extraMuted[i], true, () {
             setState(() => extraMuted[i] = !extraMuted[i]);
+            _mexeuNaMao();
             applyVolumes();
           }),
         ],
@@ -2385,6 +2831,89 @@ class _HomePageState extends State<HomePage> {
         ),
       );
 
+  // Mais opções da cifra (item 3): jargão fora da frente, com
+  // texto curto — nada de ícone sem nome.
+  void _maisOpcoesCifra() {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: superficie,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text('Mais opções da cifra',
+                  style:
+                      TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 6),
+              Text(
+                motorCifra == 'btc'
+                    ? 'Cifra do motor novo (nuvem). '
+                        'Motor de acordes BTC (ISMIR 2019), uso não comercial.'
+                    : 'Cifra do motor do aparelho (reserva). '
+                        'Refazer busca a do motor novo na nuvem.',
+                style:
+                    TextStyle(fontSize: 13, color: Colors.grey.shade400),
+              ),
+              const SizedBox(height: 14),
+              OutlinedButton.icon(
+                onPressed: (refazendoCifra || separando)
+                    ? null
+                    : () {
+                        Navigator.pop(sheetContext);
+                        refazerCifra();
+                      },
+                icon: const Icon(Icons.refresh),
+                label: Text(refazendoCifra
+                    ? 'Refazendo a cifra…'
+                    : 'Refazer cifra (motor novo)'),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: conferindo
+                    ? null
+                    : () {
+                        Navigator.pop(sheetContext);
+                        setState(() => modoConferir = true);
+                        conferirCifra();
+                      },
+                icon: const Icon(Icons.fact_check_outlined),
+                label: const Text('Conferir acordes (segunda análise)'),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: () {
+                  setState(() => modoConferir = !modoConferir);
+                  Navigator.pop(sheetContext);
+                },
+                icon: Icon(modoConferir
+                    ? Icons.visibility_off_outlined
+                    : Icons.visibility_outlined),
+                label: Text(modoConferir
+                    ? 'Esconder tempos e ✓/⚠ (leitura limpa)'
+                    : 'Mostrar tempos e ✓/⚠ (modo conferir)'),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: _cifraTexto()));
+                  Navigator.pop(sheetContext);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Cifra copiada!')),
+                  );
+                },
+                icon: const Icon(Icons.copy),
+                label: const Text('Copiar cifra com letra'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _cifraTab() {
     if (analysis == null) return _vazio('Analisando os acordes…');
     final intro = letra.isEmpty
@@ -2398,89 +2927,47 @@ class _HomePageState extends State<HomePage> {
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
           child: Row(
             children: [
-              ChoiceChip(
-                label: const Text('Simplificada'),
-                selected: cifraSimples,
-                onSelected: (_) {
-                  setState(() => cifraSimples = true);
-                  salvarMeta();
-                },
-              ),
+              _opcaoBtn('Simplificada', cifraSimples, () {
+                setState(() => cifraSimples = true);
+                salvarMeta();
+              }),
               const SizedBox(width: 8),
-              ChoiceChip(
-                label: const Text('Completa'),
-                selected: !cifraSimples,
-                onSelected: (_) {
-                  setState(() => cifraSimples = false);
+              _opcaoBtn('Completa', !cifraSimples, () {
+                setState(() => cifraSimples = false);
+                salvarMeta();
+              }),
+              const Spacer(),
+              // fonte da letra ajustável na própria tela (item 12)
+              IconButton(
+                icon: const Icon(Icons.text_decrease),
+                tooltip: 'Letra menor',
+                onPressed: () {
+                  setState(() =>
+                      cifraFonte = (cifraFonte - 0.1).clamp(0.85, 1.4));
                   salvarMeta();
                 },
               ),
-              const Spacer(),
               IconButton(
-                icon: Icon(conferindo
-                    ? Icons.hourglass_top
-                    : Icons.fact_check_outlined),
-                tooltip: 'Dupla conferência da cifra',
-                onPressed: conferindo ? null : conferirCifra,
-              ),
-              IconButton(
-                icon: const Icon(Icons.copy),
-                tooltip: 'Copiar cifra com letra',
+                icon: const Icon(Icons.text_increase),
+                tooltip: 'Letra maior',
                 onPressed: () {
-                  Clipboard.setData(
-                      ClipboardData(text: _cifraTexto()));
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Cifra copiada!')),
-                  );
+                  setState(() =>
+                      cifraFonte = (cifraFonte + 0.1).clamp(0.85, 1.4));
+                  salvarMeta();
                 },
               ),
             ],
           ),
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 2, 16, 0),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      motorCifra == 'btc'
-                          ? 'Cifra do motor novo (nuvem)'
-                          : 'Cifra do motor do aparelho (reserva — '
-                              'toque em Refazer cifra)',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: motorCifra == 'btc'
-                            ? destaque
-                            : Colors.grey.shade300,
-                      ),
-                    ),
-                    Text(
-                      'Motor de acordes BTC (ISMIR 2019) · '
-                      'uso não comercial',
-                      style: TextStyle(
-                          fontSize: 11, color: Colors.grey.shade500),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                onPressed:
-                    (refazendoCifra || separando) ? null : refazerCifra,
-                icon: refazendoCifra
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.refresh, size: 18),
-                label: Text(refazendoCifra ? 'Refazendo…' : 'Refazer cifra'),
-              ),
-            ],
+          padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: _maisOpcoesCifra,
+              icon: const Icon(Icons.more_horiz),
+              label: const Text('Mais opções da cifra'),
+            ),
           ),
         ),
         Expanded(
@@ -2556,21 +3043,23 @@ class _HomePageState extends State<HomePage> {
               ),
               child: Row(
                 children: [
-                  SizedBox(
-                    width: 52,
-                    child: Text(
-                      fmt(Duration(
-                          milliseconds: (seg.start * 1000).round())),
-                      style: TextStyle(color: Colors.grey.shade400),
+                  // tempo só no modo conferir (leitura limpa, item 12)
+                  if (modoConferir)
+                    SizedBox(
+                      width: 52,
+                      child: Text(
+                        fmt(Duration(
+                            milliseconds: (seg.start * 1000).round())),
+                        style: TextStyle(color: Colors.grey.shade400),
+                      ),
                     ),
-                  ),
                   Text(
-                    conferencia.containsKey(i)
+                    modoConferir && conferencia.containsKey(i)
                         ? '${transposed(seg)} '
                             '${conferencia[i]!['concorda'] == true ? '✓' : '⚠'}'
                         : transposed(seg),
                     style: TextStyle(
-                      fontSize: 21,
+                      fontSize: 21 * cifraFonte,
                       fontWeight: FontWeight.bold,
                       color: ativa ? Colors.white : destaque,
                     ),
@@ -2679,14 +3168,14 @@ class _HomePageState extends State<HomePage> {
                 Text(
                   porPalavra[i] ?? ' ',
                   style: TextStyle(
-                      fontSize: 16,
+                      fontSize: 16 * cifraFonte,
                       fontWeight: FontWeight.bold,
                       color: ativa ? destaque : Colors.grey.shade500),
                 ),
                 Text(
                   palavras[i],
                   style: TextStyle(
-                      fontSize: 26,
+                      fontSize: 26 * cifraFonte,
                       fontWeight: FontWeight.w600,
                       color: ativa ? Colors.white : Colors.grey.shade500),
                 ),
@@ -2710,6 +3199,8 @@ class _HomePageState extends State<HomePage> {
     return b.toString();
   }
 
+  // Grade contínua (item 13): 4 compassos por linha, acorde só
+  // onde muda, número pequeno e um trechinho da letra.
   Widget _compassosTab() {
     final a = analysis;
     if (a == null) return _vazio('Analisando os compassos…');
@@ -2717,8 +3208,8 @@ class _HomePageState extends State<HomePage> {
     for (var i = 0; i + 3 < a.beats.length; i += 4) {
       compassos.add(a.beats.sublist(i, i + 4));
     }
-    final t = position.inMilliseconds / 1000;
     final compassoAtual = _alvoCompasso;
+    final linhas = (compassos.length + 3) ~/ 4;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -2728,82 +3219,19 @@ class _HomePageState extends State<HomePage> {
             controller: compassosScroll,
             scrollCacheExtent: const ScrollCacheExtent.pixels(20000),
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-            itemCount: compassos.length,
-            itemBuilder: (_, c) {
-              final beats = compassos[c];
-              final fim = c + 1 < compassos.length
-                  ? compassos[c + 1].first
-                  : a.duration;
-              final texto = letra
-                  .where((l) => l.inicio < fim && l.fim > beats.first)
-                  .map((l) => l.texto)
-                  .join(' ');
-              final atual = c == compassoAtual;
-              return Container(
-                key: _chaveDe(_chavesCompassos, c),
-                margin: const EdgeInsets.only(bottom: 14),
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: atual
-                      ? destaque.withValues(alpha: 0.12)
-                      : Colors.transparent,
-                  borderRadius: BorderRadius.circular(12),
-                  border: atual ? Border.all(color: destaque) : null,
-                ),
-                child: Column(
+            itemCount: linhas,
+            itemBuilder: (_, linha) {
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('${c + 1}',
-                        style: TextStyle(color: Colors.grey.shade500)),
-                    const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        for (var b = 0; b < 4; b++)
-                          Expanded(
-                            child: GestureDetector(
-                              onTap: () => seekAll(Duration(
-                                  milliseconds:
-                                      (beats[b] * 1000).round())),
-                              child: Container(
-                                height: 64,
-                                margin:
-                                    EdgeInsets.only(right: b < 3 ? 4 : 0),
-                                decoration: BoxDecoration(
-                                  color: t >= beats[b] &&
-                                          t < (b < 3 ? beats[b + 1] : fim)
-                                      ? Colors.white
-                                      : superficie,
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                alignment: Alignment.centerLeft,
-                                padding: const EdgeInsets.only(left: 10),
-                                child: Text(
-                                  _acordeEm(beats[b]),
-                                  style: TextStyle(
-                                    fontSize: 19,
-                                    fontWeight: FontWeight.bold,
-                                    color: t >= beats[b] &&
-                                            t <
-                                                (b < 3
-                                                    ? beats[b + 1]
-                                                    : fim)
-                                        ? Colors.black
-                                        : Colors.grey.shade300,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                    if (texto.isNotEmpty)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 6),
-                        child: Text(texto,
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                                fontSize: 16,
-                                color: Colors.grey.shade400)),
+                    for (var k = 0; k < 4; k++)
+                      Expanded(
+                        child: linha * 4 + k < compassos.length
+                            ? _celulaCompasso(linha * 4 + k, compassos,
+                                linha * 4 + k == compassoAtual)
+                            : const SizedBox(),
                       ),
                   ],
                 ),
@@ -2824,6 +3252,72 @@ class _HomePageState extends State<HomePage> {
             );
           }),
       ],
+    );
+  }
+
+  Widget _celulaCompasso(
+      int c, List<List<double>> compassos, bool atual) {
+    final a = analysis!;
+    final beats = compassos[c];
+    final fim =
+        c + 1 < compassos.length ? compassos[c + 1].first : a.duration;
+    // acordes que entram neste compasso, sem repetir seguido
+    final acordes = <String>[];
+    for (final b in beats) {
+      final nome = _acordeEm(b);
+      if (nome.isNotEmpty && (acordes.isEmpty || acordes.last != nome)) {
+        acordes.add(nome);
+      }
+    }
+    final texto = letra
+        .where((l) => l.inicio < fim && l.fim > beats.first)
+        .map((l) => l.texto)
+        .join(' ');
+    return GestureDetector(
+      onTap: () =>
+          seekAll(Duration(milliseconds: (beats.first * 1000).round())),
+      child: Container(
+        key: _chaveDe(_chavesCompassos, c),
+        height: 96,
+        margin: const EdgeInsets.only(right: 6),
+        padding: const EdgeInsets.all(8),
+        decoration: BoxDecoration(
+          color: atual
+              ? destaque.withValues(alpha: 0.18)
+              : superficie,
+          borderRadius: BorderRadius.circular(10),
+          border: atual ? Border.all(color: destaque) : null,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('${c + 1}',
+                style:
+                    TextStyle(fontSize: 11, color: Colors.grey.shade500)),
+            const SizedBox(height: 2),
+            Text(
+              acordes.isEmpty ? '·' : acordes.join(' '),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 19,
+                fontWeight: FontWeight.bold,
+                color: atual ? Colors.white : destaque,
+              ),
+            ),
+            if (texto.isNotEmpty)
+              Expanded(
+                child: Text(
+                  texto,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                      fontSize: 11, color: Colors.grey.shade400),
+                ),
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -2935,11 +3429,42 @@ class _HomePageState extends State<HomePage> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              IconButton(
-                icon: Icon(Icons.timer,
-                    color: metroOn ? destaque : Colors.white),
-                tooltip: 'Metrônomo',
-                onPressed: _metroSheet,
+              // metrônomo em 1 toque (item 8): toque liga/desliga
+              // mostrando o BPM; segurar abre os ajustes
+              GestureDetector(
+                onTap: () {
+                  setState(() => metroOn = !metroOn);
+                  _ligarMetro();
+                },
+                onLongPress: _metroSheet,
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  decoration: BoxDecoration(
+                    color: metroOn
+                        ? destaque.withValues(alpha: 0.25)
+                        : superficie,
+                    borderRadius: BorderRadius.circular(24),
+                    border:
+                        metroOn ? Border.all(color: destaque) : null,
+                  ),
+                  alignment: Alignment.center,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.timer,
+                          size: 20,
+                          color: metroOn ? destaque : Colors.white),
+                      const SizedBox(width: 6),
+                      Text('Metrônomo ${metroBpm.round()}',
+                          style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color:
+                                  metroOn ? destaque : Colors.white)),
+                    ],
+                  ),
+                ),
               ),
               IconButton(
                 icon: const Icon(Icons.fast_rewind, size: 34),
@@ -2954,12 +3479,27 @@ class _HomePageState extends State<HomePage> {
                 icon: const Icon(Icons.fast_forward, size: 34),
                 onPressed: () => seekAll(position + const Duration(seconds: 10)),
               ),
-              IconButton(
-                icon: const Icon(Icons.tag),
-                tooltip: 'Mudar o tom',
+              // transpor num lugar só, mostrando o tom (item 9)
+              OutlinedButton(
                 onPressed: _tomSheet,
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(24)),
+                ),
+                child: Text(
+                  analysis == null
+                      ? 'Tom'
+                      : 'Tom ${nomeTomTransposto(analysis!.keyName, transpose).split(' ').first}'
+                          '${transpose == 0 ? '' : ' (${transpose > 0 ? '+' : ''}$transpose)'}',
+                  style: const TextStyle(fontSize: 13),
+                ),
               ),
             ],
+          ),
+          const Center(
+            child: Text('Segure o metrônomo pra ajustar',
+                style: TextStyle(fontSize: 11, color: Colors.grey)),
           ),
         ],
       ),
@@ -3089,148 +3629,153 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  String get nomeAndamento {
-    final b = metroBpm;
-    if (b < 60) return 'Largo';
-    if (b < 76) return 'Adagio';
-    if (b < 108) return 'Andante';
-    if (b < 132) return 'Moderato';
-    if (b < 168) return 'Allegro';
-    return 'Vivace';
-  }
-
   void _metroSheet() {
     showModalBottomSheet(
       context: context,
       backgroundColor: superficie,
+      isScrollControlled: true,
       builder: (_) => StatefulBuilder(
-        builder: (context, setSheet) => Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  const Text('Metrônomo Inteligente',
-                      style: TextStyle(
-                          fontSize: 18, fontWeight: FontWeight.bold)),
-                  const Spacer(),
-                  Switch(
-                    value: metroOn,
-                    onChanged: (v) {
-                      setState(() => metroOn = v);
-                      setSheet(() {});
-                      _ligarMetro();
-                    },
-                  ),
-                ],
-              ),
-              Row(
-                children: [
-                  const Text('Volume'),
-                  Expanded(
-                    child: Slider(
-                      value: metroVolume,
+        builder: (context, setSheet) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Text('Metrônomo',
+                        style: TextStyle(
+                            fontSize: 18, fontWeight: FontWeight.bold)),
+                    const Spacer(),
+                    Switch(
+                      value: metroOn,
                       onChanged: (v) {
-                        setState(() => metroVolume = v);
+                        setState(() => metroOn = v);
                         setSheet(() {});
-                        clickPlayer.setVolume(metroOn ? v : 0);
+                        _ligarMetro();
                       },
                     ),
-                  ),
-                  const Text('L & R'),
-                  SizedBox(
-                    width: 110,
-                    child: Slider(
-                      value: metroPan,
-                      min: -1,
-                      max: 1,
-                      onChanged: (v) {
-                        setState(() => metroPan = v);
-                        setSheet(() {});
-                      },
-                      onChangeEnd: (_) => _ligarMetro(),
-                    ),
-                  ),
-                ],
-              ),
-              const Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text('Subdivisão')),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  for (final v in [0.5, 1.0, 2.0])
+                  ],
+                ),
+                Row(
+                  children: [
+                    const Text('Volume do clique'),
                     Expanded(
-                      child: Padding(
-                        padding: const EdgeInsets.only(right: 8),
-                        child: ChoiceChip(
-                          label: Text('${v}x'),
-                          selected: subdiv == v,
-                          onSelected: (_) {
-                            setState(() => subdiv = v);
-                            setSheet(() {});
-                            _ligarMetro();
-                          },
-                        ),
+                      child: Slider(
+                        value: metroVolume,
+                        onChanged: (v) {
+                          setState(() => metroVolume = v);
+                          setSheet(() {});
+                          applyVolumes();
+                        },
                       ),
                     ),
-                ],
-              ),
-              const SizedBox(height: 18),
-              Text(nomeAndamento,
-                  style: TextStyle(color: Colors.grey.shade400)),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  IconButton(
-                    icon: const Icon(Icons.remove, size: 30),
+                  ],
+                ),
+                const Text('Ouvir o clique'),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    for (final (rotulo, pan) in [
+                      ('Nos dois lados', 0.0),
+                      ('Só esquerdo', -1.0),
+                      ('Só direito', 1.0),
+                    ])
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: _opcaoBtn(rotulo, metroPan == pan, () {
+                            setState(() => metroPan = pan);
+                            setSheet(() {});
+                            _ligarMetro();
+                          }),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                const Text('Clique'),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    for (final (rotulo, valor) in [
+                      ('Metade das batidas', 0.5),
+                      ('Em toda batida', 1.0),
+                      ('Dobro', 2.0),
+                    ])
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: _opcaoBtn(rotulo, subdiv == valor, () {
+                            setState(() => subdiv = valor);
+                            setSheet(() {});
+                            _ligarMetro();
+                          }),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 18),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    IconButton(
+                      icon: const Icon(Icons.remove, size: 30),
+                      onPressed: () {
+                        setState(
+                            () => metroBpm = (metroBpm - 1).clamp(40, 220));
+                        setSheet(() {});
+                        applyAudio();
+                        _ligarMetro();
+                      },
+                    ),
+                    Container(
+                      width: 84,
+                      height: 84,
+                      decoration: const BoxDecoration(
+                          color: Colors.white, shape: BoxShape.circle),
+                      alignment: Alignment.center,
+                      child: Text('${metroBpm.round()}',
+                          style: const TextStyle(
+                              fontSize: 26,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.black)),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.add, size: 30),
+                      onPressed: () {
+                        setState(
+                            () => metroBpm = (metroBpm + 1).clamp(40, 220));
+                        setSheet(() {});
+                        applyAudio();
+                        _ligarMetro();
+                      },
+                    ),
+                  ],
+                ),
+                const Center(child: Text('batidas por minuto (BPM)')),
+                const SizedBox(height: 8),
+                const Text(
+                  'O clique segue as batidas da música. '
+                  'Mudar o BPM muda a velocidade dela junto.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 13),
+                ),
+                Center(
+                  child: TextButton(
                     onPressed: () {
-                      setState(() => metroBpm = (metroBpm - 1).clamp(40, 220));
+                      setState(
+                          () => metroBpm = bpmOriginal.roundToDouble());
                       setSheet(() {});
                       applyAudio();
                       _ligarMetro();
                     },
+                    child: const Text('Voltar ao andamento original'),
                   ),
-                  Container(
-                    width: 84,
-                    height: 84,
-                    decoration: const BoxDecoration(
-                        color: Colors.white, shape: BoxShape.circle),
-                    alignment: Alignment.center,
-                    child: Text('${metroBpm.round()}',
-                        style: const TextStyle(
-                            fontSize: 26,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.black)),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.add, size: 30),
-                    onPressed: () {
-                      setState(() => metroBpm = (metroBpm + 1).clamp(40, 220));
-                      setSheet(() {});
-                      applyAudio();
-                      _ligarMetro();
-                    },
-                  ),
-                ],
-              ),
-              const Text(
-                'O clique segue as batidas detectadas da música. '
-                'Mudar o BPM muda a velocidade dela junto.',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 13),
-              ),
-              TextButton(
-                onPressed: () {
-                  setState(() => metroBpm = bpmOriginal.roundToDouble());
-                  setSheet(() {});
-                  applyAudio();
-                  _ligarMetro();
-                },
-                child: const Text('Voltar ao original'),
-              ),
-            ],
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -3246,13 +3791,16 @@ class _HomePageState extends State<HomePage> {
   Future<void> _ligarMetro() async {
     final a = analysis;
     if (!metroOn || a == null || a.beats.isEmpty) {
-      clickPlayer.setVolume(0);
+      // desligado: sincronizador pausa o clique (não decodifica)
+      applyVolumes();
       return;
     }
     final chave =
         '${projeto?.id}-${a.beats.length}-${a.beats.first}-$subdiv-$metroPan-${a.downbeat}';
     if (chave != _cliqueChave) {
       _cliqueChave = chave;
+      _cliquePronto = false;
+      applyVolumes(); // pausa clique velho enquanto renderiza
       final bytes = await compute(
         (args) => renderTrilhaClique(args.$1, args.$2,
             subdiv: args.$3, pan: args.$4, downbeat: args.$5),
@@ -3261,13 +3809,13 @@ class _HomePageState extends State<HomePage> {
       final docs = await getApplicationDocumentsDirectory();
       final caminho = '${docs.path}/trilha-clique.wav';
       await File(caminho).writeAsBytes(bytes);
-      final estavaTocando = playing;
       await clickPlayer.setFilePath(caminho);
-      await clickPlayer.seek(position);
-      applyAudio();
-      if (estavaTocando) clickPlayer.play();
+      _cliquePronto = true;
     }
-    clickPlayer.setVolume(metroVolume);
+    // entra sincronizado: seek pra posição atual + play se tocando
+    _ultimaSelecao = '';
+    applyVolumes();
+    applyAudio();
   }
 
 }

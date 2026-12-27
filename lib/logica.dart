@@ -559,3 +559,247 @@ Uint8List renderTrilhaClique(List<double> beats, double duracao,
   b.add(pcm.buffer.asUint8List());
   return b.toBytes();
 }
+
+// ---------- quais players podem tocar (áudio picotando) ----------
+//
+// Causa do picote no POCO (v0.20): togglePlay/seekAll/applyAudio
+// ligavam TODOS os players ao mesmo tempo — original + 9 trilhas +
+// 8 extras + clique = até 19 ExoPlayers decodificando, mesmo
+// mutados, fora do solo ou nem prontos, cada um com pitch/velocidade.
+// Trilha mutada com volume 0 continua decodificando e comendo CPU.
+// A regra agora: só toca quem está audível E pronto. Quem sai do
+// audível pausa; quem volta entra com seek pra posição atual.
+// Esta seleção é pura pra bateria provar sem aparelho.
+
+/// Resultado da seleção: quem pode estar tocando agora.
+class SelecaoAudivel {
+  SelecaoAudivel(this.trilhas, this.extras, this.original, this.clique);
+  final List<bool> trilhas;
+  final List<bool> extras;
+  final bool original;
+  final bool clique;
+
+  int get total =>
+      trilhas.where((b) => b).length +
+      extras.where((b) => b).length +
+      (original ? 1 : 0) +
+      (clique ? 1 : 0);
+
+  /// Assinatura pra tela saber se a seleção mudou (volume mexendo
+  /// sem cruzar o zero não muda a assinatura: nada de seek à toa).
+  String get chave =>
+      '${trilhas.map((b) => b ? 1 : 0).join()}|'
+      '${extras.map((b) => b ? 1 : 0).join()}|'
+      '${original ? 1 : 0}${clique ? 1 : 0}';
+}
+
+/// Quem é audível agora:
+/// - trilha: pronta, sem mudo, volume > 0 e (sem solo ativo ou ela
+///   é o solo). No modo "ouvir original", nenhuma trilha toca.
+/// - extra (pad, 2ª voz...): pronto, sem mudo, volume > 0 e sem
+///   solo ativo (solo é "só isto"). Extra recém-gerado nasce com
+///   volume 0: não toca até o usuário subir.
+/// - original: antes de chegar a 1ª trilha (enquanto separa, é ele
+///   que toca) ou no modo "ouvir original". Com trilha pronta ele
+///   pausa — tocar junto dobraria o som e gastaria um decodificador.
+/// - clique do metrônomo: só com metrônomo ligado e trilha de
+///   clique já renderizada/carregada.
+SelecaoAudivel selecionarAudiveis({
+  required List<bool> trilhasProntas,
+  required List<bool> trilhasMutadas,
+  required List<bool> trilhasSolo,
+  required List<double> trilhasVolumes,
+  required List<bool> extrasProntos,
+  required List<bool> extrasMutados,
+  required List<double> extrasVolumes,
+  required bool originalPronto,
+  required bool ouvirOriginal,
+  required bool metronomoLigado,
+  required bool cliquePronto,
+}) {
+  final temSolo = trilhasSolo.any((s) => s);
+  final temTrilhaPronta = trilhasProntas.any((p) => p);
+  return SelecaoAudivel(
+    [
+      for (var i = 0; i < trilhasProntas.length; i++)
+        !ouvirOriginal &&
+            trilhasProntas[i] &&
+            !trilhasMutadas[i] &&
+            trilhasVolumes[i] > 0.001 &&
+            (!temSolo || trilhasSolo[i]),
+    ],
+    [
+      for (var i = 0; i < extrasProntos.length; i++)
+        !ouvirOriginal &&
+            !temSolo &&
+            extrasProntos[i] &&
+            !extrasMutados[i] &&
+            extrasVolumes[i] > 0.001,
+    ],
+    originalPronto && (ouvirOriginal || !temTrilhaPronta),
+    metronomoLigado && cliquePronto,
+  );
+}
+
+// ---------- modos de separação em linguagem de uso ----------
+
+/// Nome do modo como o usuário pensa ("pra quê"), não pela trilha.
+/// Mesmo nome no app e na PWA.
+String nomeModoSeparacao(String modo) => switch (modo) {
+  'voz-violao' => 'Pra cantar junto (karaokê)',
+  'voz-cordas' => 'Pra tocar viola/violão junto',
+  'banda' => 'Banda completa',
+  _ => 'Pra tocar viola/violão junto',
+};
+
+String descricaoModoSeparacao(String modo) => switch (modo) {
+  'voz-violao' =>
+    'A voz separada do acompanhamento · 2 trilhas, o mais rápido',
+  'voz-cordas' =>
+    'Voz + cordas (violão e viola juntos) + resto da banda · rápido',
+  'banda' =>
+    'Estudar cada instrumento: voz, bateria, baixo, guitarra, '
+        'piano e outros · mais lento',
+  _ => '',
+};
+
+// ---------- demonstração "ver como fica" ----------
+//
+// Música curtinha sintetizada no aparelho (sem nuvem, sem arquivo
+// no APK): progressão Am–F–C–G a 120 BPM, já "separada" em voz
+// (melodia), cordas (acordes) e resto (baixo + chocalho). É um
+// exemplo rotulado, pra pessoa ver o resultado antes de mandar a
+// música de verdade.
+
+const demoDuracao = 16.0;
+const demoBpm = 120.0;
+
+/// Acordes da demo por compasso: (raiz pc, sufixo, notas do acorde
+/// em MIDI, nota do baixo em MIDI).
+const _demoAcordes = <(int, String, List<int>, int)>[
+  (9, 'm', [57, 60, 64], 45), // Am
+  (5, '', [53, 57, 60], 41), // F
+  (0, '', [55, 60, 64], 48), // C
+  (7, '', [55, 59, 62], 43), // G
+  (9, 'm', [57, 60, 64], 45),
+  (5, '', [53, 57, 60], 41),
+  (0, '', [55, 60, 64], 48),
+  (7, '', [55, 59, 62], 43),
+];
+
+/// Melodia da "voz", uma nota por batida (32 batidas).
+const _demoMelodia = [
+  69, 72, 76, 72, 69, 72, 77, 72, //
+  72, 76, 79, 76, 74, 71, 74, 79, //
+  76, 72, 69, 72, 77, 72, 69, 65, //
+  72, 76, 72, 67, 71, 74, 71, 67,
+];
+
+const demoLetra = <(double, double, String)>[
+  (0, 4, 'Vem cantar comigo esta canção'),
+  (4, 8, 'Toca a viola, bate o coração'),
+  (8, 12, 'Se a voz sumir, é o karaokê'),
+  (12, 16, 'E a cifra mostra onde pôr a mão'),
+];
+
+double _freqMidi(int midi) =>
+    440 * pow(2, (midi - 69) / 12).toDouble();
+
+/// WAV mono 22.050 Hz da parte pedida: 'original' (tudo junto),
+/// 'voz', 'cordas' ou 'resto'. As três trilhas somam o original.
+Uint8List gerarWavDemo(String parte) {
+  const taxa = 22050;
+  final frames = (demoDuracao * taxa).round();
+  final mix = Float64List(frames);
+  void nota(int midi, double inicio, double duracao, double amplitude,
+      {double harmonico = 0.25}) {
+    final f = _freqMidi(midi);
+    final ini = (inicio * taxa).round();
+    final n = (duracao * taxa).round();
+    for (var i = 0; i < n; i++) {
+      final pos = ini + i;
+      if (pos < 0 || pos >= frames) continue;
+      final t = i / taxa;
+      // ataque curto + decaimento: soa como nota tocada, sem clique
+      final env = min(1.0, i / (0.01 * taxa)) * exp(-t * 2.2);
+      mix[pos] += amplitude *
+          env *
+          (sin(2 * pi * f * t) + harmonico * sin(4 * pi * f * t));
+    }
+  }
+
+  final querVoz = parte == 'original' || parte == 'voz';
+  final querCordas = parte == 'original' || parte == 'cordas';
+  final querResto = parte == 'original' || parte == 'resto';
+  for (var compasso = 0; compasso < 8; compasso++) {
+    final acorde = _demoAcordes[compasso];
+    final base = compasso * 2.0;
+    for (var batida = 0; batida < 4; batida++) {
+      final t = base + batida * 0.5;
+      if (querVoz) {
+        nota(_demoMelodia[compasso * 4 + batida], t, 0.48, 0.30,
+            harmonico: 0.15);
+      }
+      if (querCordas) {
+        for (final n in acorde.$3) {
+          nota(n, t, 0.5, 0.13);
+        }
+      }
+      if (querResto) {
+        if (batida % 2 == 0) nota(acorde.$4, t, 0.45, 0.32, harmonico: 0.1);
+        // chocalho: ruído curto determinístico na batida
+        final ini = (t * taxa).round();
+        var semente = 12345 + compasso * 4 + batida;
+        for (var i = 0; i < 900; i++) {
+          final pos = ini + i;
+          if (pos >= frames) break;
+          semente = (semente * 1103515245 + 12345) & 0x7fffffff;
+          mix[pos] +=
+              ((semente / 0x7fffffff) * 2 - 1) * 0.05 * exp(-i / 220);
+        }
+      }
+    }
+  }
+  final pcm = Int16List(frames);
+  for (var i = 0; i < frames; i++) {
+    pcm[i] = (mix[i].clamp(-1.0, 1.0) * 30000).round();
+  }
+  final b = BytesBuilder();
+  void str(String s) => b.add(s.codeUnits);
+  void u32(int v) => b.add(
+      (ByteData(4)..setUint32(0, v, Endian.little)).buffer.asUint8List());
+  void u16(int v) => b.add(
+      (ByteData(2)..setUint16(0, v, Endian.little)).buffer.asUint8List());
+  str('RIFF');
+  u32(36 + frames * 2);
+  str('WAVEfmt ');
+  u32(16);
+  u16(1); // PCM
+  u16(1); // mono
+  u32(taxa);
+  u32(taxa * 2);
+  u16(2);
+  u16(16);
+  str('data');
+  u32(frames * 2);
+  b.add(pcm.buffer.asUint8List());
+  return b.toBytes();
+}
+
+/// Segmentos de acorde da demo (um por compasso), prontos pra tela.
+List<ChordSeg> segmentosDemo() => [
+      for (var i = 0; i < _demoAcordes.length; i++)
+        ChordSeg(
+          i * 2.0,
+          i * 2.0 + 2.0,
+          noteNames[_demoAcordes[i].$1] + _demoAcordes[i].$2,
+          _demoAcordes[i].$1,
+          _demoAcordes[i].$2,
+          1.0,
+          _demoAcordes[i].$1,
+          0,
+        ),
+    ];
+
+List<double> batidasDemo() =>
+    [for (var i = 0; i < 32; i++) i * 0.5];
