@@ -19,7 +19,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'analise.dart';
 import 'logica.dart';
 
-const appVersion = 'v0.22';
+const appVersion = 'v0.23';
 const nuvemUrl =
     'https://ederssilva-apps--ouvir-mp3-separador-api.us-east.modal.run';
 const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
@@ -223,6 +223,7 @@ class _HomePageState extends State<HomePage> {
   // lembrada entre musicas e salva no projeto
   List<String> instrumentosEscolhidos = ['voz', 'cordas', 'resto'];
   bool hifi = false;
+  bool tutorialVisto = false;
   // preset do mixer: 'karaoke' | 'so-voz' | 'tudo' | 'personalizado'
   String presetAtivo = 'tudo';
   // modo "ouvir original" (item 6): só o original toca
@@ -331,6 +332,7 @@ class _HomePageState extends State<HomePage> {
             inst.where(stemFiles.contains).toList();
       }
       hifi = pref['hifi'] as bool? ?? false;
+      tutorialVisto = pref['tutorialVisto'] as bool? ?? false;
     } catch (_) {}
   }
 
@@ -341,6 +343,7 @@ class _HomePageState extends State<HomePage> {
         'modoSeparacao': modoLembrado,
         'instrumentos': instrumentosEscolhidos,
         'hifi': hifi,
+        'tutorialVisto': tutorialVisto,
       }));
     } catch (_) {}
   }
@@ -386,6 +389,11 @@ class _HomePageState extends State<HomePage> {
         ..addAll(lista);
       carregandoBiblioteca = false;
     });
+    if (!tutorialVisto && mounted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !tutorialVisto) mostrarTutorial();
+      });
+    }
   }
 
   Map<String, dynamic> _segJson(ChordSeg s) => {
@@ -2237,6 +2245,79 @@ class _HomePageState extends State<HomePage> {
     return projeto == null ? _biblioteca() : _telaProjeto();
   }
 
+
+  // ---------- tutorial (primeira vez + menu) ----------
+  Future<void> mostrarTutorial() async {
+    const passos = <(IconData, String, String)>[
+      (Icons.add_circle_outline, 'Adicione uma música',
+       'Toque em “Adicionar música” e escolha o arquivo. Também dá pra gravar ou colar um link.'),
+      (Icons.tune, 'Escolha os instrumentos',
+       'Antes de separar, diga o que tem na música: voz, bateria, baixo… ou use uma opção pronta.'),
+      (Icons.graphic_eq, 'Mixer e karaokê',
+       'Cada instrumento vira uma trilha. Tire a voz pra cantar junto, ou deixe só ela pra aprender.'),
+      (Icons.lyrics_outlined, 'Cifra com letra',
+       'A cifra e a letra acompanham a música sozinhas. Toque num acorde pra ouvir dali.'),
+      (Icons.timer_outlined, 'Metrônomo e tom',
+       'O metrônomo clica nas batidas da música. Dá pra mudar o tom e a velocidade sem deformar o som.'),
+      (Icons.share_outlined, 'Compartilhe o projeto',
+       'Envie a música já separada pra quem vai tocar junto. Abre pronta, sem separar de novo.'),
+    ];
+    var passo = 0;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) {
+          final (icone, titulo, texto) = passos[passo];
+          final ultimo = passo == passos.length - 1;
+          return AlertDialog(
+            icon: Icon(icone, size: 52, color: destaque),
+            title: Text(titulo, textAlign: TextAlign.center),
+            content: Column(mainAxisSize: MainAxisSize.min, children: [
+              Text(texto, textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 16, height: 1.4)),
+              const SizedBox(height: 18),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  for (var i = 0; i < passos.length; i++)
+                    Container(
+                      width: i == passo ? 22 : 8, height: 8,
+                      margin: const EdgeInsets.symmetric(horizontal: 3),
+                      decoration: BoxDecoration(
+                        color: i == passo ? destaque : Colors.grey.shade700,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                ],
+              ),
+            ]),
+            actionsAlignment: MainAxisAlignment.spaceBetween,
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(ultimo ? '' : 'Pular'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                    backgroundColor: destaque,
+                    foregroundColor: Colors.black),
+                onPressed: ultimo
+                    ? () => Navigator.pop(ctx)
+                    : () => setLocal(() => passo++),
+                child: Text(ultimo ? 'Começar' : 'Próximo'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (!tutorialVisto) {
+      tutorialVisto = true;
+      await _salvarPreferencias();
+    }
+  }
+
   Widget _biblioteca() {
     final visiveis = projetos
         .where((p) =>
@@ -2256,8 +2337,27 @@ class _HomePageState extends State<HomePage> {
                       style: TextStyle(
                           fontSize: 30, fontWeight: FontWeight.bold)),
                   const Spacer(),
-                  Text(appVersion,
-                      style: TextStyle(color: Colors.grey.shade500)),
+                  PopupMenuButton<String>(
+                    tooltip: 'Menu',
+                    onSelected: (v) {
+                      if (v == 'tutorial') mostrarTutorial();
+                    },
+                    itemBuilder: (_) => [
+                      const PopupMenuItem(
+                        value: 'tutorial',
+                        child: ListTile(
+                          leading: Icon(Icons.school_outlined),
+                          title: Text('Tutorial'),
+                          contentPadding: EdgeInsets.zero,
+                        ),
+                      ),
+                      const PopupMenuItem(
+                        enabled: false,
+                        value: 'versao',
+                        child: Text('Ouvir MP3 $appVersion'),
+                      ),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -2279,32 +2379,32 @@ class _HomePageState extends State<HomePage> {
                 label: const Text('Adicionar música'),
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 6, 20, 0),
-              child: Row(
-                children: [
-                  TextButton.icon(
-                    onPressed: gravarMusica,
-                    icon: const Icon(Icons.fiber_manual_record, size: 18),
-                    label: const Text('ou grave'),
-                  ),
-                  TextButton.icon(
-                    onPressed: adicionarLinkDireto,
-                    icon: const Icon(Icons.link, size: 18),
-                    label: const Text('ou cole um link'),
-                  ),
-                  const Spacer(),
-                  if (projetos.isEmpty)
-                    TextButton.icon(
-                      onPressed: abrirDemo,
-                      icon: const Icon(Icons.play_circle_outline,
-                          size: 18),
-                      label: const Text('Ver como fica'),
-                    ),
+            Align(
+              alignment: Alignment.center,
+              child: PopupMenuButton<String>(
+                tooltip: 'Outras formas de adicionar',
+                onSelected: (v) {
+                  if (v == 'gravar') gravarMusica();
+                  if (v == 'link') adicionarLinkDireto();
+                  if (v == 'demo') abrirDemo();
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem(
+                      value: 'gravar',
+                      child: Text('Gravar pelo microfone')),
+                  PopupMenuItem(
+                      value: 'link', child: Text('Colar link de arquivo')),
+                  PopupMenuItem(
+                      value: 'demo',
+                      child: Text('Ver como fica (demonstração)')),
                 ],
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  child: Text('Outras formas de adicionar',
+                      style: TextStyle(color: Colors.grey.shade400)),
+                ),
               ),
             ),
-            // busca só quando há repertório pra buscar (item 1)
             if (projetos.length >= 4)
               Padding(
                 padding: const EdgeInsets.fromLTRB(20, 8, 20, 6),
@@ -2326,7 +2426,7 @@ class _HomePageState extends State<HomePage> {
               Padding(
                 padding: const EdgeInsets.fromLTRB(20, 8, 20, 4),
                 child: Text(
-                    'Suas músicas (${visiveis.length}) · recentes primeiro',
+                    'Suas músicas (${visiveis.length})',
                     style: TextStyle(color: Colors.grey.shade400)),
               ),
             Expanded(
@@ -2343,19 +2443,9 @@ class _HomePageState extends State<HomePage> {
                                     size: 56, color: destaque),
                                 const SizedBox(height: 14),
                                 const Text(
-                                  'Nenhuma música ainda.\nToque em “Adicionar música”, '
-                                  'escolha a música e a gente separa os '
-                                  'instrumentos, a cifra e a letra pra você.',
+                                  'Nenhuma música ainda.',
                                   textAlign: TextAlign.center,
                                   style: TextStyle(fontSize: 16),
-                                ),
-                                const SizedBox(height: 18),
-                                OutlinedButton.icon(
-                                  onPressed: abrirDemo,
-                                  icon: const Icon(
-                                      Icons.play_circle_outline),
-                                  label: const Text(
-                                      'Ver como fica (demonstração)'),
                                 ),
                               ],
                             ),
