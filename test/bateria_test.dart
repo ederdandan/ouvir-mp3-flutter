@@ -10,6 +10,7 @@ import 'package:ouvir_mp3_separador/analise.dart';
 import 'package:ouvir_mp3_separador/logica.dart';
 
 void main() {
+  testesMetronomo();
   // 1. Ícone: adaptive icon declarado e arte em todos os tamanhos.
   // (A conferência dentro do APK gerado é feita na entrega, com aapt.)
   test('1 icone adaptativo existe e nao e o do Flutter', () {
@@ -155,5 +156,38 @@ void main() {
     }
     expect(extensaoSuportada('documento.pdf'), isFalse);
     expect(extensaoSuportada('sem-extensao'), isFalse);
+  });
+}
+
+void testesMetronomo() {
+  test('trilha de clique: picos exatamente nas batidas', () {
+    final beats = [0.5, 1.1, 1.7, 2.3, 2.9];
+    final wav = renderTrilhaClique(beats, 3.5, downbeat: 1);
+    final pcm = Int16List.view(wav.buffer, 44);
+    int picoEm(double t) {
+      var m = 0;
+      final c = (t * 44100).round();
+      for (var i = c; i < c + 2205; i++) {
+        if (pcm[i * 2].abs() > m) m = pcm[i * 2].abs();
+      }
+      return m;
+    }
+
+    for (final b in beats) {
+      expect(picoEm(b), greaterThan(10000), reason: 'clique em $b');
+    }
+    // silencio entre batidas
+    expect(picoEm(0.8), lessThan(100));
+    // acento (tempo 1 = batida 1) mais forte que as outras
+    expect(picoEm(1.1), greaterThan(picoEm(0.5)));
+  });
+
+  test('subdivisao 2 clica no meio tempo; 0,5 pula batida sim nao', () {
+    final beats = [0.0, 1.0, 2.0, 3.0];
+    final grade = GradeBatidas(beats, downbeat: 0);
+    expect(grade.cliquesEntre(-1, 4, 2).length, 8);
+    expect(grade.cliquesEntre(-1, 4, 0.5).map((c) => c.batida), [0, 2]);
+    expect(
+        grade.cliquesEntre(-1, 4, 1).where((c) => c.acento).single.batida, 0);
   });
 }

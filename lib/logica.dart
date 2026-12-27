@@ -1,6 +1,9 @@
 // Lógica pura do Ouvir MP3 (sem Flutter): tom, grade de batidas do
 // metrônomo, formatos/links e formas de acorde. Fica separada da tela
 // para a bateria de testes provar o comportamento sem aparelho.
+import 'dart:math';
+import 'dart:typed_data';
+
 import 'analise.dart';
 
 /// Limite de transposição em semitons (acima disso o som fica estranho).
@@ -48,8 +51,9 @@ class Clique {
 /// velocidade, pausa, seek e loop acompanham sozinhos, porque quem
 /// manda é a posição na música, não um relógio solto.
 class GradeBatidas {
-  GradeBatidas(this.beats);
+  GradeBatidas(this.beats, {this.downbeat = 0});
   final List<double> beats;
+  final int downbeat;
 
   /// Cliques com tempo em (de, ate] — o intervalo que a posição percorreu
   /// desde a última checagem. subdiv: 0.5 = uma batida sim outra não,
@@ -67,8 +71,8 @@ class GradeBatidas {
       for (var s = 0; s < subs.length; s++) {
         final quando = t + passo * subs[s];
         if (quando <= de || quando > ate) continue;
-        if (subdiv == 0.5 && i % 2 == 1) continue;
-        cliques.add(Clique(i, s, s == 0 && i % 4 == 0));
+        if (subdiv == 0.5 && (i - downbeat) % 2 == 1) continue;
+        cliques.add(Clique(i, s, s == 0 && (i - downbeat) % 4 == 0));
       }
       if (t > ate) break;
     }
@@ -491,4 +495,67 @@ bool deveRolar({
   final confortavelTopo = topoViewport + alturaViewport * 0.15;
   final confortavelFim = topoViewport + alturaViewport * 0.75;
   return topoItem < confortavelTopo || topoItem + alturaItem > confortavelFim;
+}
+
+
+/// Renderiza a trilha de clique inteira (WAV estereo 44,1 kHz) com um
+/// clique exatamente no tempo de cada batida. Ela toca como mais uma
+/// trilha sincronizada ao transporte — sem seek+play por clique, que
+/// no ExoPlayer atrasa dezenas de ms de forma variavel e era o que
+/// fazia o metronomo parecer fora do tempo mesmo com a grade certa.
+Uint8List renderTrilhaClique(List<double> beats, double duracao,
+    {double subdiv = 1, double pan = 0, int downbeat = 0}) {
+  const taxa = 44100;
+  final frames = max(1, (duracao * taxa).ceil());
+  final pcm = Int16List(frames * 2);
+  final volL = pan > 0 ? 1 - pan : 1.0;
+  final volR = pan < 0 ? 1 + pan : 1.0;
+  void clique(double tempo, double frequencia, double amplitude) {
+    final inicio = (tempo * taxa).round();
+    const amostras = 2205; // 50 ms
+    for (var i = 0; i < amostras; i++) {
+      final pos = inicio + i;
+      if (pos < 0 || pos >= frames) continue;
+      final env = exp(-i / 500);
+      final v = sin(2 * pi * frequencia * i / taxa) * env * amplitude;
+      pcm[pos * 2] = (pcm[pos * 2] + v * volL * 30000).round().clamp(-32768, 32767);
+      pcm[pos * 2 + 1] =
+          (pcm[pos * 2 + 1] + v * volR * 30000).round().clamp(-32768, 32767);
+    }
+  }
+
+  final grade = GradeBatidas(beats, downbeat: downbeat);
+  for (final c in grade.cliquesEntre(-1, duracao + 1, subdiv)) {
+    final passo = c.batida + 1 < beats.length
+        ? beats[c.batida + 1] - beats[c.batida]
+        : 0.5;
+    final tempo = beats[c.batida] + (c.sub == 1 ? passo / 2 : 0);
+    if (c.acento) {
+      clique(tempo, 2600, 1.0);
+    } else if (c.sub == 1) {
+      clique(tempo, 1200, 0.45);
+    } else {
+      clique(tempo, 1800, 0.8);
+    }
+  }
+  final b = BytesBuilder();
+  void str(String s) => b.add(s.codeUnits);
+  void u32(int v) => b.add(
+      (ByteData(4)..setUint32(0, v, Endian.little)).buffer.asUint8List());
+  void u16(int v) => b.add(
+      (ByteData(2)..setUint16(0, v, Endian.little)).buffer.asUint8List());
+  str('RIFF');
+  u32(36 + frames * 4);
+  str('WAVEfmt ');
+  u32(16);
+  u16(1);
+  u16(2);
+  u32(taxa);
+  u32(taxa * 4);
+  u16(4);
+  u16(16);
+  str('data');
+  u32(frames * 4);
+  b.add(pcm.buffer.asUint8List());
+  return b.toBytes();
 }

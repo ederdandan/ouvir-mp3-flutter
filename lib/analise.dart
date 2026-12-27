@@ -27,9 +27,12 @@ class ChordSeg {
 
 class Analysis {
   Analysis(this.duration, this.bpm, this.beats, this.segments, this.keyName,
-      this.keyShort);
+      this.keyShort,
+      {this.downbeat = 0});
   double duration, bpm;
   List<double> beats;
+  // indice da batida que e o tempo 1 do compasso (0..3)
+  int downbeat;
   List<ChordSeg> segments;
   String keyName, keyShort;
 }
@@ -95,7 +98,7 @@ List<double> _gradeBatidas(
   for (var i = 0; i < n; i++) {
     env[i] = onsetEnv[i] / maximo;
   }
-  const peso = 20.0; // rigidez do andamento (validado no Chora Viola)
+  const peso = 60.0; // rigidez: 20 perseguia o dedilhado (intervalo oscilando +-8%)
   final lo = max(1, (periodo * 0.6).floor());
   final hi = max(lo + 1, (periodo * 1.45).ceil());
   final score = Float64List(n);
@@ -179,7 +182,7 @@ Analysis analyzeSamples(Float32List samples, int sampleRate) {
     }
   }
   // envelope de ataques
-  const onsetHop = 1024;
+  const onsetHop = 512; // salto 23ms: fase do clique erra metade
   final onsetHopTime = onsetHop / sampleRate;
   final onsetFrames = max(1, samples.length ~/ onsetHop);
   final onsetEnv = Float32List(onsetFrames);
@@ -439,7 +442,29 @@ Analysis analyzeSamples(Float32List samples, int sampleRate) {
       keyMode = 'menor';
     }
   }
+  // tempo 1: deslocamento (0..3) com ataques mais fortes em media;
+  // sem isso o acento caia numa batida qualquer e o clique parecia
+  // fora do compasso mesmo com a grade certa
+  var downbeat = 0;
+  var melhorForca = -1.0;
+  for (var d = 0; d < 4; d++) {
+    var soma = 0.0;
+    var conta = 0;
+    for (var i = d; i < beats.length; i += 4) {
+      final q = (beats[i] / onsetHopTime).round();
+      if (q >= 0 && q < onsetEnv.length) {
+        soma += onsetEnv[q];
+        conta++;
+      }
+    }
+    final forca = conta == 0 ? 0.0 : soma / conta;
+    if (forca > melhorForca) {
+      melhorForca = forca;
+      downbeat = d;
+    }
+  }
   return Analysis(duration, bpm, beats, segments,
       '${notePt[keyRoot]} $keyMode',
-      noteNames[keyRoot] + (keyMode == 'menor' ? 'm' : ''));
+      noteNames[keyRoot] + (keyMode == 'menor' ? 'm' : ''),
+      downbeat: downbeat);
 }

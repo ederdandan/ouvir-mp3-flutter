@@ -19,7 +19,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'analise.dart';
 import 'logica.dart';
 
-const appVersion = 'v0.19';
+const appVersion = 'v0.20';
 const nuvemUrl =
     'https://ederssilva-apps--ouvir-mp3-separador-api.us-east.modal.run';
 const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
@@ -172,10 +172,9 @@ class _HomePageState extends State<HomePage> {
   double metroVolume = 0.7;
   double metroPan = 0;
   double subdiv = 1;
-  Timer? metroTimer;
   final clickPlayer = AudioPlayer();
-  final clickAcentoPlayer = AudioPlayer();
-  double _metroUltimaPos = 0;
+  String _cliqueChave = '';
+  int metaAnaliseVersao = 3;
 
   String arquivoMusica = 'musica.mp3';
   String modoSeparacao = 'voz-cordas';
@@ -209,7 +208,6 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     ticker?.cancel();
-    metroTimer?.cancel();
     cifraScroll.dispose();
     compassosScroll.dispose();
     for (final p in players) {
@@ -217,7 +215,6 @@ class _HomePageState extends State<HomePage> {
     }
     originalPlayer.dispose();
     clickPlayer.dispose();
-    clickAcentoPlayer.dispose();
     for (final p in extraPlayers) {
       p.dispose();
     }
@@ -306,12 +303,13 @@ class _HomePageState extends State<HomePage> {
       },
       if (analysis != null)
         'analise': {
-          'versao': 2,
+          'versao': 3,
           'duration': analysis!.duration,
           'bpm': analysis!.bpm,
           'keyName': analysis!.keyName,
           'keyShort': analysis!.keyShort,
           'beats': analysis!.beats,
+          'downbeat': analysis!.downbeat,
           // qual motor gerou a cifra exibida e a cifra do aparelho
           // guardada pra conferir (projeto antigo não tem: abre local)
           'motor': motorCifra,
@@ -793,6 +791,7 @@ class _HomePageState extends State<HomePage> {
           };
         }
         final a = meta['analise'] as Map<String, dynamic>?;
+        metaAnaliseVersao = (a?['versao'] as int?) ?? 3;
         if (a != null && (a['versao'] as int? ?? 1) >= 2) {
           analysis = Analysis(
             (a['duration'] as num).toDouble(),
@@ -801,6 +800,7 @@ class _HomePageState extends State<HomePage> {
             [for (final s in (a['segments'] as List)) _segDeJson(s as Map)],
             a['keyName'] as String,
             a['keyShort'] as String,
+            downbeat: (a['downbeat'] as num?)?.toInt() ?? 0,
           );
           // projeto antigo não tem motor/segmentosLocais: a cifra
           // dele é a do aparelho, e ela mesma serve de local
@@ -838,7 +838,20 @@ class _HomePageState extends State<HomePage> {
     applyVolumes();
     applyAudio();
     if (position > Duration.zero) await seekAll(position);
-    if (analysis == null) await analisar();
+    if (analysis == null) {
+      await analisar();
+    } else if ((metaAnaliseVersao) < 3) {
+      // grade de batidas antiga: reanalisa so o andamento, mantendo
+      // a cifra exibida (BTC ou local) intacta
+      final segmentos = analysis!.segments;
+      final motor = motorCifra;
+      await analisar();
+      if (analysis != null) {
+        analysis!.segments = segmentos;
+        motorCifra = motor;
+        await salvarMeta();
+      }
+    }
     if (novo) {
       await salvarMeta();
       escolherESeparar();
@@ -1571,6 +1584,7 @@ class _HomePageState extends State<HomePage> {
       extraPlayers[i]
           .setVolume(extraPronta[i] && !extraMuted[i] ? extraVolumes[i] : 0);
     }
+    clickPlayer.setVolume(metroOn ? metroVolume : 0);
   }
 
   void applyAudio() {
@@ -1581,10 +1595,11 @@ class _HomePageState extends State<HomePage> {
       p.setSpeed(velocidade);
       p.setPitch(tom);
     }
+    clickPlayer.setSpeed(velocidade);
   }
 
   Future<void> togglePlay() async {
-    final todos = [originalPlayer, ...players, ...extraPlayers];
+    final todos = [originalPlayer, ...players, ...extraPlayers, clickPlayer];
     if (playing) {
       for (final p in todos) {
         p.pause();
@@ -1593,7 +1608,6 @@ class _HomePageState extends State<HomePage> {
       if (duration > Duration.zero &&
           position >= duration - const Duration(milliseconds: 500)) {
         position = Duration.zero;
-        _metroUltimaPos = 0;
       }
       for (final p in todos) {
         await p.seek(position);
@@ -1608,10 +1622,9 @@ class _HomePageState extends State<HomePage> {
     var destino = d;
     if (destino < Duration.zero) destino = Duration.zero;
     if (duration > Duration.zero && destino > duration) destino = duration;
-    _metroUltimaPos = destino.inMilliseconds / 1000;
     setState(() => position = destino);
     d = destino;
-    for (final p in [originalPlayer, ...players, ...extraPlayers]) {
+    for (final p in [originalPlayer, ...players, ...extraPlayers, clickPlayer]) {
       await p.seek(d);
     }
   }
@@ -3121,8 +3134,7 @@ class _HomePageState extends State<HomePage> {
                       onChanged: (v) {
                         setState(() => metroVolume = v);
                         setSheet(() {});
-                        clickPlayer.setVolume(v);
-                        clickAcentoPlayer.setVolume(v);
+                        clickPlayer.setVolume(metroOn ? v : 0);
                       },
                     ),
                   ),
@@ -3137,7 +3149,7 @@ class _HomePageState extends State<HomePage> {
                         setState(() => metroPan = v);
                         setSheet(() {});
                       },
-                      onChangeEnd: (_) => _prepararCliques(),
+                      onChangeEnd: (_) => _ligarMetro(),
                     ),
                   ),
                 ],
@@ -3225,85 +3237,39 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  // O clique segue a GRADE de batidas detectada na música: dispara
-  // quando a posição do play cruza o tempo de uma batida. Velocidade
-  // 0.5x, pausa, seek e loop acompanham porque quem manda é a posição
-  // na mídia — não um relógio solto nem BPM reescalado (eram os dois
-  // defeitos: posição lida de um estado atualizado a cada 250 ms e
-  // batidas divididas pelo fator de BPM, saindo da grade).
-  Future<void> _prepararCliques() async {
-    final docs = await getApplicationDocumentsDirectory();
-    final normal = '${docs.path}/clique.wav';
-    final acento = '${docs.path}/clique-acento.wav';
-    await File(normal).writeAsBytes(_cliqueWav(1800));
-    await File(acento).writeAsBytes(_cliqueWav(2600));
-    await clickPlayer.setFilePath(normal);
-    await clickAcentoPlayer.setFilePath(acento);
-    await clickPlayer.setVolume(metroVolume);
-    await clickAcentoPlayer.setVolume(metroVolume);
-  }
-
+  // Metronomo = trilha de clique pre-renderizada nas batidas reais,
+  // tocando sincronizada ao transporte (play/pausa/seek/loop/
+  // velocidade acompanham porque e mais uma trilha). Antes cada
+  // clique era seek(0)+play num player: o ExoPlayer atrasa dezenas
+  // de ms de forma variavel, e o clique saia fora do tempo mesmo
+  // com a grade certa.
   Future<void> _ligarMetro() async {
-    metroTimer?.cancel();
-    if (!metroOn) return;
-    await _prepararCliques();
-    _metroUltimaPos = position.inMilliseconds / 1000;
-    metroTimer = Timer.periodic(const Duration(milliseconds: 20), (_) {
-      final a = analysis;
-      if (a == null || a.beats.isEmpty) return;
-      // posição direta do player, sem passar pelo estado da tela
-      final fonte =
-          temTrilhas ? players[stemPronta.indexOf(true)] : originalPlayer;
-      if (!fonte.playing) {
-        _metroUltimaPos = fonte.position.inMilliseconds / 1000;
-        return;
-      }
-      final agora = fonte.position.inMilliseconds / 1000;
-      final de = _metroUltimaPos;
-      _metroUltimaPos = agora;
-      // salto grande = seek/loop: realinha sem clicar no caminho
-      if (agora <= de || agora - de > 1.0) return;
-      for (final clique in GradeBatidas(a.beats).cliquesEntre(de, agora, subdiv)) {
-        final player = clique.acento ? clickAcentoPlayer : clickPlayer;
-        player.seek(Duration.zero);
-        player.play();
-      }
-    });
+    final a = analysis;
+    if (!metroOn || a == null || a.beats.isEmpty) {
+      clickPlayer.setVolume(0);
+      return;
+    }
+    final chave =
+        '${projeto?.id}-${a.beats.length}-${a.beats.first}-$subdiv-$metroPan-${a.downbeat}';
+    if (chave != _cliqueChave) {
+      _cliqueChave = chave;
+      final bytes = await compute(
+        (args) => renderTrilhaClique(args.$1, args.$2,
+            subdiv: args.$3, pan: args.$4, downbeat: args.$5),
+        (a.beats, a.duration, subdiv, metroPan, a.downbeat),
+      );
+      final docs = await getApplicationDocumentsDirectory();
+      final caminho = '${docs.path}/trilha-clique.wav';
+      await File(caminho).writeAsBytes(bytes);
+      final estavaTocando = playing;
+      await clickPlayer.setFilePath(caminho);
+      await clickPlayer.seek(position);
+      applyAudio();
+      if (estavaTocando) clickPlayer.play();
+    }
+    clickPlayer.setVolume(metroVolume);
   }
 
-  Uint8List _cliqueWav(double frequencia) {
-    const taxa = 44100;
-    const amostras = 2205; // 50 ms
-    final pcm = Int16List(amostras * 2);
-    final volL = metroPan > 0 ? 1 - metroPan : 1.0;
-    final volR = metroPan < 0 ? 1 + metroPan : 1.0;
-    for (var i = 0; i < amostras; i++) {
-      final env = exp(-i / 500);
-      final s = sin(2 * pi * frequencia * i / taxa) * env;
-      pcm[i * 2] = (s * volL * 30000).round();
-      pcm[i * 2 + 1] = (s * volR * 30000).round();
-    }
-    final b = BytesBuilder();
-    void str(String s) => b.add(s.codeUnits);
-    void u32(int v) => b.add(
-        (ByteData(4)..setUint32(0, v, Endian.little)).buffer.asUint8List());
-    void u16(int v) => b.add(
-        (ByteData(2)..setUint16(0, v, Endian.little)).buffer.asUint8List());
-    str('RIFF');
-    u32(36 + amostras * 4);
-    str('WAVEfmt ');
-    u32(16);
-    u16(1);
-    u16(2);
-    u32(taxa);
-    u32(taxa * 4);
-    u16(4);
-    u16(16);
-    str('data');
-    u32(amostras * 4);
-    b.add(pcm.buffer.asUint8List());
-    return b.toBytes();
-  }
 }
 
 class _FretPainter extends CustomPainter {
