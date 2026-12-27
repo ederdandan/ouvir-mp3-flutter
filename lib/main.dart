@@ -19,7 +19,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'analise.dart';
 import 'logica.dart';
 
-const appVersion = 'v0.21';
+const appVersion = 'v0.22';
 const nuvemUrl =
     'https://ederssilva-apps--ouvir-mp3-separador-api.us-east.modal.run';
 const nuvemSenha = 'VZIkt1xfv8e552mqVWyD4s_IQkZD_wQa';
@@ -46,6 +46,25 @@ const modosSeparacao = <String, List<String>>{
   'voz-violao': ['voz', 'acompanhamento'],
   'voz-cordas': ['voz', 'cordas', 'resto'],
   'banda': ['voz', 'bateria', 'baixo', 'guitarra', 'piano', 'outros'],
+};
+// Separacao basica (estilo print de referencia, identidade propria):
+// rotulo -> instrumentos pedidos a nuvem
+const separacaoBasica = <String, List<String>>{
+  'Vocais, Bateria, Baixo, Outros': ['voz', 'bateria', 'baixo', 'outros'],
+  'Vocais + Instrumental': ['voz', 'acompanhamento'],
+  'Pra cantar junto (karaokê)': ['voz', 'acompanhamento'],
+  'Pra tocar viola/violão junto': ['voz', 'cordas', 'resto'],
+  'Banda completa': ['voz', 'bateria', 'baixo', 'guitarra', 'piano', 'outros'],
+};
+// interruptores da separacao personalizada: id -> rotulo
+const instrumentosPersonalizados = <String, String>{
+  'voz': 'Voz',
+  'bateria': 'Bateria',
+  'baixo': 'Baixo',
+  'guitarra': 'Guitarra / Violão',
+  'piano': 'Piano / Teclado',
+  'outros': 'Outros',
+  'cordas': 'Cordas (viola + violão juntos)',
 };
 const extraNames = [
   'Pad', 'Piano (gerado)', 'Baixo (gerado)', 'Bateria (gerada)',
@@ -200,6 +219,10 @@ class _HomePageState extends State<HomePage> {
   // modo lembrado entre músicas (preferencias.json); null = nunca
   // escolheu, a folha de modos aparece na primeira música
   String? modoLembrado;
+  // escolha de instrumentos (basica ou personalizada) + HI-FI,
+  // lembrada entre musicas e salva no projeto
+  List<String> instrumentosEscolhidos = ['voz', 'cordas', 'resto'];
+  bool hifi = false;
   // preset do mixer: 'karaoke' | 'so-voz' | 'tudo' | 'personalizado'
   String presetAtivo = 'tudo';
   // modo "ouvir original" (item 6): só o original toca
@@ -302,14 +325,23 @@ class _HomePageState extends State<HomePage> {
         modoLembrado = modo;
         modoSeparacao = modo;
       }
+      final inst = (pref['instrumentos'] as List?)?.cast<String>();
+      if (inst != null && inst.isNotEmpty) {
+        instrumentosEscolhidos =
+            inst.where(stemFiles.contains).toList();
+      }
+      hifi = pref['hifi'] as bool? ?? false;
     } catch (_) {}
   }
 
   Future<void> _salvarPreferencias() async {
     try {
       final f = await _arquivoPreferencias();
-      await f.writeAsString(
-          jsonEncode({'modoSeparacao': modoLembrado}));
+      await f.writeAsString(jsonEncode({
+        'modoSeparacao': modoLembrado,
+        'instrumentos': instrumentosEscolhidos,
+        'hifi': hifi,
+      }));
     } catch (_) {}
   }
 
@@ -387,6 +419,8 @@ class _HomePageState extends State<HomePage> {
       'arquivo': arquivoMusica,
       'cifraSimples': cifraSimples,
       'modoSeparacao': modoSeparacao,
+      'instrumentos': instrumentosEscolhidos,
+      'hifi': hifi,
       'fixado': p.fixado,
       'ultimoUso': (p.ultimoUso ?? p.data).toIso8601String(),
       'cifraFonte': cifraFonte,
@@ -837,6 +871,13 @@ class _HomePageState extends State<HomePage> {
             (meta['cifraFonte'] as num?)?.toDouble().clamp(0.85, 1.4) ??
                 1.0;
         modoSeparacao = meta['modoSeparacao'] as String? ?? 'voz-cordas';
+        final instSalvos =
+            (meta['instrumentos'] as List?)?.cast<String>();
+        if (instSalvos != null && instSalvos.isNotEmpty) {
+          instrumentosEscolhidos =
+              instSalvos.where(stemFiles.contains).toList();
+        }
+        hifi = meta['hifi'] as bool? ?? hifi;
         position = Duration(milliseconds: meta['posicao'] as int? ?? 0);
         final vols = (meta['volumes'] as List?)?.cast<num>();
         if (vols != null) {
@@ -936,16 +977,9 @@ class _HomePageState extends State<HomePage> {
     if (metroOn && analysis != null) _ligarMetro();
     if (novo) {
       await salvarMeta();
-      if (modoLembrado != null) {
-        // já escolheu uma vez: separa direto no modo lembrado,
-        // sem decisão técnica no caminho (dá pra trocar depois
-        // em "Separar de novo / trocar o modo")
-        modoSeparacao = modoLembrado!;
-        await salvarMeta();
-        separarNuvem();
-      } else {
-        escolherESeparar();
-      }
+      // antes de separar, pergunta o que tem na musica (basica ou
+      // personalizada), ja preenchido com a ultima escolha
+      escolherESeparar();
     }
   }
 
@@ -1016,63 +1050,179 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> escolherESeparar() async {
     if (projeto == null || separando) return;
-    final escolha = await showModalBottomSheet<String>(
+    var escolhidos = List<String>.of(instrumentosEscolhidos);
+    var hifiLocal = hifi;
+    String? basicaAtiva;
+    for (final e in separacaoBasica.entries) {
+      if (e.value.length == escolhidos.length &&
+          e.value.every(escolhidos.contains)) {
+        basicaAtiva = e.key;
+        break;
+      }
+    }
+    final confirmar = await showModalBottomSheet<bool>(
       context: context,
       backgroundColor: superficie,
-      builder: (_) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('Como você vai usar?',
-                  style: TextStyle(
-                      fontSize: 19, fontWeight: FontWeight.bold)),
-              const SizedBox(height: 6),
-              Text(
-                  'A gente lembra sua escolha pras próximas músicas. '
-                  'Violão e viola vêm juntos na trilha de cordas: '
-                  'a tecnologia atual não separa os dois.',
-                  style: TextStyle(color: Colors.grey.shade400)),
-              const SizedBox(height: 14),
-              _opcaoModo('voz-violao', Icons.bolt),
-              _opcaoModo('voz-cordas', Icons.music_note),
-              _opcaoModo('banda', Icons.library_music),
-            ],
-          ),
-        ),
+      isScrollControlled: true,
+      builder: (_) => StatefulBuilder(
+        builder: (context, setFolha) {
+          Widget cartaoBasica(String rotulo, List<String> inst) {
+            final ativo = basicaAtiva == rotulo;
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Material(
+                color: ativo ? Colors.white : fundo,
+                borderRadius: BorderRadius.circular(16),
+                child: ListTile(
+                  minTileHeight: 64,
+                  leading: Icon(Icons.call_split,
+                      color: ativo ? Colors.black : destaque),
+                  title: Text(rotulo,
+                      style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: ativo ? Colors.black : Colors.white)),
+                  subtitle: Text('${inst.length} faixas',
+                      style: TextStyle(
+                          color: ativo
+                              ? Colors.black54
+                              : Colors.grey.shade400)),
+                  trailing: ativo
+                      ? const Icon(Icons.check_circle,
+                          color: Colors.black54)
+                      : null,
+                  onTap: () => setFolha(() {
+                    basicaAtiva = rotulo;
+                    escolhidos = List<String>.of(inst);
+                  }),
+                ),
+              ),
+            );
+          }
+
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('O que tem nessa música?',
+                        style: TextStyle(
+                            fontSize: 20, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 4),
+                    Text(
+                        'Escolha o que separar. A gente lembra sua '
+                        'escolha pras próximas músicas.',
+                        style: TextStyle(color: Colors.grey.shade400)),
+                    const SizedBox(height: 16),
+                    const Text('Separação básica',
+                        style: TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 10),
+                    for (final e in separacaoBasica.entries)
+                      cartaoBasica(e.key, e.value),
+                    const SizedBox(height: 8),
+                    const Text('Separação personalizada',
+                        style: TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 4),
+                    Text(
+                        'Ligue só os instrumentos que você quer '
+                        'receber. Violão e viola vêm juntos em '
+                        'Cordas: a tecnologia atual não separa os dois.',
+                        style: TextStyle(color: Colors.grey.shade400)),
+                    const SizedBox(height: 10),
+                    for (final e in instrumentosPersonalizados.entries)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Material(
+                          color: fundo,
+                          borderRadius: BorderRadius.circular(16),
+                          child: SwitchListTile(
+                            minTileHeight: 60,
+                            secondary: Icon(
+                                stemIcons[stemFiles.indexOf(e.key)],
+                                color: destaque),
+                            title: Text(e.value),
+                            value: escolhidos.contains(e.key),
+                            activeThumbColor: destaque,
+                            onChanged: (ligado) => setFolha(() {
+                              basicaAtiva = null;
+                              if (ligado) {
+                                if (!escolhidos.contains(e.key)) {
+                                  escolhidos.add(e.key);
+                                }
+                              } else {
+                                escolhidos.remove(e.key);
+                              }
+                            }),
+                          ),
+                        ),
+                      ),
+                    const SizedBox(height: 6),
+                    Material(
+                      color: fundo,
+                      borderRadius: BorderRadius.circular(16),
+                      child: SwitchListTile(
+                        minTileHeight: 64,
+                        secondary:
+                            const Icon(Icons.bolt, color: destaque),
+                        title: const Text('HI-FI',
+                            style:
+                                TextStyle(fontWeight: FontWeight.bold)),
+                        subtitle: const Text(
+                            'Qualidade maior (320 kbps); o download '
+                            'das trilhas fica maior'),
+                        value: hifiLocal,
+                        activeThumbColor: destaque,
+                        onChanged: (v) =>
+                            setFolha(() => hifiLocal = v),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: destaque,
+                          foregroundColor: Colors.black,
+                          minimumSize: const Size(48, 56),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(16)),
+                        ),
+                        onPressed: escolhidos.isEmpty
+                            ? null
+                            : () => Navigator.pop(context, true),
+                        child: Text(
+                            escolhidos.isEmpty
+                                ? 'Escolha pelo menos um instrumento'
+                                : 'Separar',
+                            style: const TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.bold)),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
       ),
     );
-    if (escolha == null) return;
+    if (confirmar != true || escolhidos.isEmpty) return;
+    // ordem canonica das trilhas
+    escolhidos.sort((a, b) =>
+        stemFiles.indexOf(a).compareTo(stemFiles.indexOf(b)));
     setState(() {
-      modoSeparacao = escolha;
-      modoLembrado = escolha;
+      instrumentosEscolhidos = escolhidos;
+      hifi = hifiLocal;
+      modoLembrado = modoSeparacao;
     });
     await _salvarPreferencias();
     await salvarMeta();
     separarNuvem();
-  }
-
-  Widget _opcaoModo(String modo, IconData icone) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Material(
-        color: fundo,
-        borderRadius: BorderRadius.circular(14),
-        child: ListTile(
-          minTileHeight: 64,
-          leading: Icon(icone, color: destaque),
-          title: Text(nomeModoSeparacao(modo),
-              style: const TextStyle(fontWeight: FontWeight.bold)),
-          subtitle: Text(descricaoModoSeparacao(modo)),
-          trailing: modoSeparacao == modo
-              ? const Icon(Icons.check_circle, color: destaque)
-              : null,
-          onTap: () => Navigator.pop(context, modo),
-        ),
-      ),
-    );
   }
 
   // Cópia leve pra enviar à nuvem: WAV de 3 min tem ~32 MB; AAC 192k
@@ -1102,12 +1252,21 @@ class _HomePageState extends State<HomePage> {
   Future<void> separarNuvem() async {
     final p = projeto;
     if (p == null || separando) return;
-    final esperadas = modosSeparacao[modoSeparacao] ?? modosSeparacao['banda']!;
+    final esperadas = List<String>.of(instrumentosEscolhidos);
     setState(() {
       separando = true;
       progresso = 0;
-      etapa = 'Separando no modo “${nomeModoSeparacao(modoSeparacao)}”…';
+      etapa = 'Separando ${esperadas.length} faixa(s)${hifi ? ' em HI-FI' : ''}…';
     });
+    // mixer mostra so o pedido: trilha antiga fora da escolha sai
+    for (var i = 0; i < stemFiles.length; i++) {
+      if (!esperadas.contains(stemFiles[i]) && stemPronta[i]) {
+        stemPronta[i] = false;
+        await players[i].pause();
+        final f = File('${p.dir.path}/${stemFiles[i]}.mp3');
+        if (await f.exists()) await f.delete();
+      }
+    }
     await WakelockPlus.enable();
     await channel.invokeMethod('bgStart', {'nome': p.nome, 'motor': 'nuvem'});
     final relogio = Stopwatch()..start();
@@ -1120,6 +1279,13 @@ class _HomePageState extends State<HomePage> {
         ..add(('--$fronteira\r\n'
                 'Content-Disposition: form-data; name="modo"\r\n\r\n'
                 '$modoSeparacao\r\n'
+                '--$fronteira\r\n'
+                'Content-Disposition: form-data; '
+                'name="instrumentos"\r\n\r\n'
+                '${esperadas.join(',')}\r\n'
+                '--$fronteira\r\n'
+                'Content-Disposition: form-data; name="hifi"\r\n\r\n'
+                '${hifi ? '1' : '0'}\r\n'
                 '--$fronteira\r\n'
                 'Content-Disposition: form-data; name="arquivo"; '
                 'filename="$nomeEnvio"\r\n'
